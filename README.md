@@ -59,7 +59,7 @@ await coros.schedule_workout(workout_id, "20261220")
 workouts = await coros.list_workouts(sport_type=1)
 ```
 
-`course` is the MCP workout object (name, sport, sections, targets) — see the [official MCP tool guide](https://github.com/coroslab/COROS-MCP/blob/main/docs/en/tools.md#training-plans-and-workouts). Upstream has no delete tool: `delete_workout` returns 501 (delete in the COROS app). Garmin scheduled-workout authoring is not wrapped (501).
+`course` is the MCP workout object (name, sport, sections, targets) — see the [official MCP tool guide](https://github.com/coroslab/COROS-MCP/blob/main/docs/en/tools.md#training-plans-and-workouts). COROS upstream has no delete tool: `delete_workout` returns 501 (delete in the COROS app). Garmin supports the full set including `delete_workout` natively — there `course` is the full Garmin workout JSON (the shape `get_workout` returns), and `create_workout(course, date=...)` uploads then schedules (dates accept `yyyyMMdd` or `yyyy-MM-dd`).
 
 ## Optional HTTP server
 

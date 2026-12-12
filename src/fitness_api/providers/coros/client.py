@@ -756,7 +756,7 @@ class CorosProvider(FitnessProvider):
             ) from exc
 
     async def list_workouts(
-        self, sport_type: int | None = None, course_type: str | None = None
+        self, sport_type: int | None = None, course_type: str | None = None, **_ignored: Any
     ) -> Any:
         arguments: dict[str, Any] = {}
         if sport_type is not None:

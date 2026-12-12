@@ -158,8 +158,45 @@ def test_garmin_by_date_kwarg_name():
     assert out["dataList"][0]["activityId"] == 1
 
 
-def test_workouts_not_supported():
-    # Scheduled-workout authoring is COROS-MCP-only in this wrapper.
-    assert client.get(f"{P}/workouts").status_code == 501
-    assert client.post(f"{P}/workouts", json={"course": {"name": "x"}}).status_code == 501
-    assert client.delete(f"{P}/workouts/1").status_code == 501
+def test_workouts_mock_crud():
+    r = client.get(f"{P}/workouts")
+    assert r.status_code == 200
+    items = r.json()
+    assert isinstance(items, list) and items and items[0]["workoutId"]
+
+    r = client.get(f"{P}/workouts", params={"start": 0, "limit": 5, "sportType": 1})
+    assert r.status_code == 200
+
+    course = {
+        "workoutName": "Mock Threshold",
+        "sportType": {"sportTypeId": 1, "sportTypeKey": "running"},
+        "workoutSegments": [],
+    }
+    r = client.post(f"{P}/workouts", json={"course": course})
+    assert r.status_code == 200
+    assert r.json()["mock"] is True and r.json()["workoutId"]
+    created_id = r.json()["workoutId"]
+
+    # With a date, creation also schedules (yyyyMMdd normalized to yyyy-MM-dd).
+    r = client.post(f"{P}/workouts", json={"course": course, "date": "20261220"})
+    assert r.status_code == 200
+    assert r.json()["scheduled"]["date"] == "2026-12-20"
+
+    r = client.get(f"{P}/workouts/{created_id}")
+    assert r.status_code == 200 and r.json()["workoutId"] == created_id
+
+    r = client.put(f"{P}/workouts/{created_id}", json={"course": course})
+    assert r.status_code == 200 and r.json()["workoutId"] == created_id
+
+    r = client.post(f"{P}/workouts/{created_id}/schedule", json={"date": "2026-12-20"})
+    assert r.status_code == 200 and r.json()["date"] == "2026-12-20"
+
+    r = client.delete(f"{P}/workouts/{created_id}")
+    assert r.status_code == 200 and r.json()["ok"] is True
+
+
+def test_workouts_validation():
+    r = client.post(f"{P}/workouts", json={"course": {}})
+    assert r.status_code == 502
+    r = client.get(f"{P}/workouts/not-a-number")
+    assert r.status_code == 502

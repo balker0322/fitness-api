@@ -37,6 +37,15 @@ logger = logging.getLogger(__name__)
 
 GARMIN_FILE_TYPES = {"fit": "ORIGINAL", "tcx": "TCX", "gpx": "GPX", "kml": "KML", "csv": "CSV"}
 
+# Generic (COROS-style numeric) sport codes -> Garmin workout sport keys.
+_GARMIN_WORKOUT_SPORT_KEYS = {
+    "1": "running",
+    "2": "cycling",
+    "3": "swimming",
+    "4": "strength",
+    "5": "trail_running",
+}
+
 
 def _iso_date(value: str | None) -> str:
     """Accept YYYYMMDD or YYYY-MM-DD, return YYYY-MM-DD."""
@@ -44,6 +53,36 @@ def _iso_date(value: str | None) -> str:
     if len(text) == 8 and text.isdigit():
         return f"{text[:4]}-{text[4:6]}-{text[6:]}"
     return text[:10]
+
+
+def _workout_id(value: Any) -> int:
+    try:
+        wid = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ProviderApiError(f"Invalid Garmin workout id '{value}'.") from None
+    if wid <= 0:
+        raise ProviderApiError(f"Invalid Garmin workout id '{value}'.")
+    return wid
+
+
+def _require_workout_course(course: Any) -> dict[str, Any]:
+    if not isinstance(course, dict) or not course:
+        raise ProviderApiError(
+            "workout 'course' must be a non-empty object (the full Garmin workout "
+            "JSON, e.g. as returned by get_workout)."
+        )
+    return course
+
+
+def _mock_workout(workout_id: int, course: dict[str, Any] | None = None) -> dict[str, Any]:
+    base = course or {}
+    return {
+        "workoutId": workout_id,
+        "workoutName": base.get("workoutName") or base.get("name") or "Mock Workout",
+        "sportType": base.get("sportType", {"sportTypeId": 1, "sportTypeKey": "running"}),
+        "workoutSegments": base.get("workoutSegments") or base.get("sections") or [],
+        "mock": True,
+    }
 
 
 def _translate(exc: Exception) -> Exception:
@@ -91,6 +130,7 @@ class GarminProvider(FitnessProvider):
         "stress": True,
         "stats": True,
         "upload": True,
+        "workouts": True,
         "token_auth": False,
     }
 
@@ -431,6 +471,83 @@ class GarminProvider(FitnessProvider):
         if isinstance(result, dict):
             return {"upload": result, "mock": False}
         return {"upload": {"message": str(result)}, "mock": False}
+
+    # -- FitnessProvider: scheduled workouts ---------------------------------------
+    # The garminconnect library exposes the full workout-service surface:
+    # library CRUD plus calendar scheduling. Payloads are Garmin workout JSON
+    # dicts (the shape get_workout returns); dates accept yyyyMMdd or
+    # yyyy-MM-dd and are normalized for the lib's YYYY-MM-DD expectation.
+
+    async def list_workouts(
+        self, start: int = 0, limit: int = 100, **kwargs: Any
+    ) -> Any:
+        if self._mock:
+            return [_mock_workout(111001), _mock_workout(222002)]
+        sport_keys = kwargs.pop("sport_keys", None) or kwargs.pop("sportKeys", None)
+        sport_type = kwargs.pop("sport_type", None)
+        kwargs.pop("course_type", None)  # Garmin has no courseType filter
+        if sport_keys is None and sport_type is not None:
+            sport_keys = [_GARMIN_WORKOUT_SPORT_KEYS.get(str(sport_type), str(sport_type))]
+        call_kwargs: dict[str, Any] = {}
+        if sport_keys:
+            call_kwargs["sport_type_keys"] = list(sport_keys)
+        for key in ("my_workouts_only", "shared_workouts_only", "include_atp", "order_by", "order_seq"):
+            if kwargs.get(key) is not None:
+                call_kwargs[key] = kwargs[key]
+        return await self._call("get_workouts", int(start), int(limit), **call_kwargs)
+
+    async def get_workout(self, workout_id: str) -> Any:
+        wid = _workout_id(workout_id)
+        if self._mock:
+            return _mock_workout(wid)
+        return await self._call("get_workout_by_id", wid)
+
+    async def create_workout(
+        self, course: dict[str, Any], *, date: str | None = None
+    ) -> Any:
+        _require_workout_course(course)
+        if self._mock:
+            created = _mock_workout(333003, course)
+            if date:
+                return {
+                    "workout": created,
+                    "scheduled": {"date": _iso_date(date), "mock": True},
+                    "mock": True,
+                }
+            return created
+        created = await self._call("upload_workout", course)
+        if date:
+            wid = None
+            if isinstance(created, dict):
+                wid = created.get("workoutId") or created.get("id")
+            if wid is None:
+                raise ProviderApiError(
+                    "Garmin created the workout but returned no workoutId to schedule."
+                )
+            scheduled = await self._call("schedule_workout", wid, _iso_date(date))
+            return {"workout": created, "scheduled": scheduled, "mock": False}
+        return created
+
+    async def update_workout(self, workout_id: str, course: dict[str, Any]) -> Any:
+        wid = _workout_id(workout_id)
+        _require_workout_course(course)
+        if self._mock:
+            return _mock_workout(wid, course)
+        return await self._call("update_workout", wid, course)
+
+    async def schedule_workout(self, workout_id: str, date: str) -> Any:
+        wid = _workout_id(workout_id)
+        if not date:
+            raise ProviderApiError("schedule_workout requires a date (yyyyMMdd or yyyy-MM-dd).")
+        if self._mock:
+            return {"workoutId": wid, "date": _iso_date(date), "mock": True}
+        return await self._call("schedule_workout", wid, _iso_date(date))
+
+    async def delete_workout(self, workout_id: str) -> None:
+        wid = _workout_id(workout_id)
+        if not self._mock:
+            await self._call("delete_workout", wid)
+        return None
 
     # -- routing ---------------------------------------------------------------------------
 

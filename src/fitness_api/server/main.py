@@ -407,10 +407,16 @@ def build_provider_router(
 
     @router.get("/workouts")
     async def list_workouts(
-        request: Request, sportType: int | None = None, courseType: str | None = None
+        request: Request,
+        sportType: int | None = None,
+        courseType: str | None = None,
+        start: int = 0,
+        limit: int = 100,
     ) -> Any:
         apply(request)
-        return await provider.list_workouts(sport_type=sportType, course_type=courseType)
+        return await provider.list_workouts(
+            sport_type=sportType, course_type=courseType, start=start, limit=limit
+        )
 
     @router.post("/workouts")
     async def create_workout(request: Request, body: WorkoutCreateRequest) -> Any:
