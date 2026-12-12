@@ -28,10 +28,13 @@ from fitness_web.config import WebSettings
 from fitness_web.db import ProviderConnection, User, WorkoutTombstone
 from fitness_web.providers import (
     build_provider,
+    coros_mcp_status,
     decrypt_creds,
+    ensure_coros_mcp_token,
     get_connection,
     persist_garmin_tokens,
     relogin_coros,
+    start_coros_oauth,
 )
 from fitness_web.security import sign_payload, verify_payload
 
@@ -44,6 +47,17 @@ class FacadeError(Exception):
 
 class FacadeNotFound(FacadeError):
     pass
+
+
+class FacadeAuthRequired(FacadeError):
+    """The connected account needs browser (re)authorization."""
+
+
+AUTH_REQUIRED_MSG = (
+    "Browser authorization is required for the connected account. "
+    "Call connect_account to get a sign-in link, have the user open it "
+    "and finish signing in, then retry."
+)
 
 
 # -- generic native-payload extraction (envelopes differ per provider) ----------
@@ -144,10 +158,11 @@ def _first_str(item: dict[str, Any], keys: tuple[str, ...]) -> str | None:
 
 
 class FitnessFacade:
-    def __init__(self, session, settings: WebSettings, user: User):
+    def __init__(self, session, settings: WebSettings, user: User, base_url: str | None = None):
         self.session = session
         self.settings = settings
         self.user = user
+        self.base_url = base_url
 
     # ids
 
@@ -183,19 +198,35 @@ class FitnessFacade:
         if conn is None:
             raise FacadeError("No fitness provider is connected. Connect one in the web app first.")
         creds = decrypt_creds(self.settings, conn)
+        if provider_name == "coros":
+            try:
+                creds = await ensure_coros_mcp_token(self.session, self.settings, conn)
+            except Exception:
+                pass  # keep stored creds; auth failures surface via _execute
         provider = build_provider(self.settings, provider_name, creds)
         await provider.startup()
         return provider, conn, creds
 
     async def _execute(self, provider_name: str, fn: Callable[[Any], Any]):
-        provider, conn, _creds = await self._build(provider_name)
+        provider, conn, creds = await self._build(provider_name)
         try:
             result = await fn(provider)
-        except ProviderAuthError:
+        except ProviderAuthError as exc:
             if provider_name != "coros":
-                raise
-            provider = await relogin_coros(self.session, self.settings, conn)
-            result = await fn(provider)
+                raise FacadeError(
+                    "The connected provider rejected the stored credentials. "
+                    "Reconnect it in the web app."
+                ) from exc
+            if not creds.get("password"):
+                # Nothing to silently re-login with: the missing piece is
+                # browser authorization (e.g. COROS MCP OAuth), not the
+                # Training Hub session.
+                raise FacadeAuthRequired(AUTH_REQUIRED_MSG) from exc
+            try:
+                provider = await relogin_coros(self.session, self.settings, conn)
+                result = await fn(provider)
+            except ProviderAuthError as exc2:
+                raise FacadeAuthRequired(AUTH_REQUIRED_MSG) from exc2
         if provider_name == "garmin":
             try:
                 persist_garmin_tokens(self.session, self.settings, provider_name, conn, provider)
@@ -222,6 +253,67 @@ class FitnessFacade:
         if native_id in self._tombstone_ids("coros"):
             return True
         return bool(name and name.startswith(DELETED_MARKER))
+
+    # browser authorization / connection status
+
+    async def connect_account(
+        self, provider_name: str = "coros", region: str = "en"
+    ) -> dict[str, Any]:
+        """Start COROS browser authorization; returns a sign-in link."""
+        if provider_name != "coros":
+            raise FacadeError(
+                "Browser sign-in is available for COROS. For Garmin, use "
+                "the connect form in the web dashboard."
+            )
+        base = (self.base_url or self.settings.public_base_url or "").rstrip("/")
+        if not base:
+            raise FacadeError(
+                "Browser authorization needs the server's public URL, "
+                "which is not configured."
+            )
+        region = region or "en"
+        conn = get_connection(self.session, self.user.id, "coros")
+        if conn is not None:
+            try:
+                region = decrypt_creds(self.settings, conn).get("region") or region
+            except Exception:
+                pass
+        redirect_uri = f"{base}/api/connections/coros/oauth/callback"
+        url, expires_at = await start_coros_oauth(
+            self.session, self.settings, self.user, region, redirect_uri
+        )
+        return {
+            "provider": "coros",
+            "authorizationUrl": url,
+            "url": url,
+            "expiresAt": expires_at.isoformat(),
+            "instructions": (
+                "Open authorizationUrl, sign in to COROS and allow access. "
+                "After approval completes, retry the original request."
+            ),
+        }
+
+    async def get_connection_status(self) -> dict[str, Any]:
+        rows = (
+            self.session.query(ProviderConnection)
+            .filter(ProviderConnection.user_id == self.user.id)
+            .order_by(ProviderConnection.id)
+            .all()
+        )
+        out: list[dict[str, Any]] = []
+        for conn in rows:
+            item: dict[str, Any] = {
+                "provider": conn.provider,
+                "status": conn.status,
+                "email": conn.external_email,
+            }
+            if conn.provider == "coros":
+                try:
+                    item.update(coros_mcp_status(decrypt_creds(self.settings, conn)))
+                except Exception:
+                    item["mcpAuthorized"] = False
+            out.append(item)
+        return {"connections": out, "defaultProvider": self.user.default_provider}
 
     # profile / activities
 

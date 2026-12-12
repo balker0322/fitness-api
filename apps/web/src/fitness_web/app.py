@@ -5,13 +5,14 @@ Run: uvicorn fitness_web.app:app --port 18001
 
 from __future__ import annotations
 
+import html
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from sqlalchemy.orm import Session
 
 from fitness_api.errors import ProviderAuthError, ProviderHttpError
@@ -19,11 +20,16 @@ from fitness_web import mcp_server
 from fitness_web.config import WebSettings
 from fitness_web.db import ProviderConnection, User, make_engine, make_session_factory
 from fitness_web.providers import (
+    complete_coros_oauth,
     connect_coros,
     connect_garmin,
+    coros_mcp_status,
+    decrypt_creds,
     delete_connection,
     get_connection,
+    merge_coros_mcp_creds,
     save_connection,
+    start_coros_oauth,
 )
 from fitness_web.security import (
     generate_mcp_token,
@@ -73,7 +79,19 @@ class McpAuthMiddleware:
             return
         scope = dict(scope)
         scope["path"] = "/mcp" + (rest if rest.startswith("/") else "/" + rest)
-        ctx_token = mcp_server.set_current_user(self.settings, self.session_factory, user_id)
+        headers = {
+            k.decode(errors="ignore").lower(): v.decode(errors="ignore")
+            for k, v in scope.get("headers", [])
+        }
+        proto = headers.get("x-forwarded-proto") or scope.get("scheme", "http")
+        host = headers.get("host", "")
+        if not host and scope.get("server"):
+            srv_host, srv_port = scope["server"]
+            host = f"{srv_host}:{srv_port}"
+        base_url = self.settings.public_base_url or f"{proto}://{host or 'localhost'}"
+        ctx_token = mcp_server.set_current_user(
+            self.settings, self.session_factory, user_id, base_url
+        )
         try:
             await self.app(scope, receive, send)
         finally:
@@ -136,21 +154,33 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
             .all()
         )
 
+    def public_base(request: Request) -> str:
+        return settings.public_base_url or str(request.base_url).rstrip("/")
+
+    def connection_payload(db: Session, c: ProviderConnection) -> dict:
+        item: dict = {
+            "provider": c.provider,
+            "status": c.status,
+            "email": c.external_email,
+            "lastValidatedAt": c.last_validated_at.isoformat() if c.last_validated_at else None,
+            "mcpAuthorized": None,
+            "mcpExpiresAt": None,
+            "restAuthorized": None,
+        }
+        if c.provider == "coros":
+            try:
+                item.update(coros_mcp_status(decrypt_creds(settings, c)))
+            except Exception:
+                item["mcpAuthorized"] = False
+        return item
+
     def me_payload(db: Session, user: User) -> dict:
         return {
             "id": user.id,
             "email": user.email,
             "defaultProvider": user.default_provider,
             "hasMcpToken": bool(user.mcp_token_hash),
-            "connections": [
-                {
-                    "provider": c.provider,
-                    "status": c.status,
-                    "email": c.external_email,
-                    "lastValidatedAt": c.last_validated_at.isoformat() if c.last_validated_at else None,
-                }
-                for c in connections_of(db, user)
-            ],
+            "connections": [connection_payload(db, c) for c in connections_of(db, user)],
         }
 
     def set_session_cookie(response: JSONResponse, user_id: int) -> JSONResponse:
@@ -231,7 +261,7 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
         user.mcp_token_hash = hash_mcp_token(token)
         user.mcp_token_created_at = datetime.now(timezone.utc)
         db.commit()
-        base = str(request.base_url).rstrip("/")
+        base = public_base(request)
         return {"token": token, "url": f"{base}/mcp/{token}"}
 
     @app.delete("/api/me/mcp-token")
@@ -255,8 +285,52 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=f"Provider error: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - surface a clean 502 to the UI
             raise HTTPException(status_code=502, detail=f"Connection failed: {exc}") from exc
+        if provider_name == "coros":
+            existing = get_connection(db, user.id, "coros")
+            if existing is not None:
+                try:
+                    creds = merge_coros_mcp_creds(decrypt_creds(settings, existing), creds)
+                except Exception:
+                    pass
         conn = save_connection(db, settings, user, provider_name, creds, external_email=email, external_id=external_id)
         return me_payload(db, user) | {"connected": conn.provider}
+
+    @app.post("/api/connections/coros/oauth/start")
+    async def coros_oauth_start(
+        request: Request,
+        payload: dict,
+        user: User = Depends(current_user),
+        db: Session = Depends(get_db),
+    ):
+        region = (payload or {}).get("region") or "en"
+        redirect_uri = public_base(request) + "/api/connections/coros/oauth/callback"
+        try:
+            url, expires_at = await start_coros_oauth(db, settings, user, region, redirect_uri)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"COROS authorization could not be started: {exc}") from exc
+        return {"url": url, "authorizationUrl": url, "expiresAt": expires_at.isoformat()}
+
+    @app.get("/api/connections/coros/oauth/callback")
+    async def coros_oauth_callback(code: str = "", state: str = "", db: Session = Depends(get_db)):
+        def _page(ok: bool, message: str) -> str:
+            title = "COROS connected" if ok else "COROS authorization failed"
+            script = "<script>setTimeout(() => window.close(), 1500);</script>" if ok else ""
+            return (
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                f"<title>{title}</title></head><body style='font-family:sans-serif'>"
+                f"<h2>{title}</h2><p>{html.escape(message)}</p>{script}</body></html>"
+            )
+
+        try:
+            await complete_coros_oauth(db, settings, code, state)
+        except ValueError as exc:
+            return HTMLResponse(_page(False, str(exc)), status_code=400)
+        except Exception:  # noqa: BLE001 - don't leak upstream detail to the browser
+            return HTMLResponse(
+                _page(False, "The authorization could not be completed. Please try again from the dashboard."),
+                status_code=502,
+            )
+        return HTMLResponse(_page(True, "Workout access authorized. You can close this tab and return to your agent."))
 
     @app.post("/api/connections/coros")
     async def connect_coros_ep(payload: dict, user: User = Depends(current_user), db: Session = Depends(get_db)):

@@ -55,6 +55,46 @@ class ProviderConnection(Base):
     )
 
 
+class OAuthClientRegistration(Base):
+    """Dynamically registered OAuth client (shared app-wide per issuer).
+
+    COROS supports RFC 7591 registration, so fitness-web registers once
+    per (issuer, redirect_uri) instead of asking the user for anything.
+    """
+
+    __tablename__ = "oauth_client_registrations"
+    __table_args__ = (
+        UniqueConstraint("issuer", "redirect_uri", name="uq_oauth_client"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    issuer: Mapped[str] = mapped_column(String(256))
+    redirect_uri: Mapped[str] = mapped_column(String(512))
+    client_id: Mapped[str] = mapped_column(String(256))
+    client_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class OAuthPendingAuth(Base):
+    """One in-flight browser authorization (state binds code -> user)."""
+
+    __tablename__ = "oauth_pending_auth"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    provider: Mapped[str] = mapped_column(String(16))
+    region: Mapped[str] = mapped_column(String(16), default="en")
+    issuer: Mapped[str] = mapped_column(String(256))
+    redirect_uri: Mapped[str] = mapped_column(String(512))
+    client_id: Mapped[str] = mapped_column(String(256))
+    client_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    code_verifier_encrypted: Mapped[str] = mapped_column(Text)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
 class WorkoutTombstone(Base):
     """Soft-deleted workouts (COROS has no upstream delete).
 

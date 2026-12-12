@@ -19,14 +19,14 @@ from fitness_web.canonical import WorkoutInput
 from fitness_web.db import User
 from fitness_web.facade import FacadeError, FitnessFacade
 
-# (settings, session_factory, user_id) set by the ASGI middleware.
-_current: ContextVar[tuple[Any, Any, int] | None] = ContextVar(
+# (settings, session_factory, user_id, base_url) set by the ASGI middleware.
+_current: ContextVar[tuple[Any, Any, int, str | None] | None] = ContextVar(
     "fitness_web_mcp_user", default=None
 )
 
 
-def set_current_user(settings, session_factory, user_id: int):
-    return _current.set((settings, session_factory, user_id))
+def set_current_user(settings, session_factory, user_id: int, base_url: str | None = None):
+    return _current.set((settings, session_factory, user_id, base_url))
 
 
 def reset_current_user(token) -> None:
@@ -37,13 +37,14 @@ async def _run(fn):
     ctx = _current.get()
     if ctx is None:
         raise RuntimeError("Unauthorized MCP request.")
-    settings, session_factory, user_id = ctx
+    settings, session_factory, user_id = ctx[:3]
+    base_url = ctx[3] if len(ctx) > 3 else None
     session = session_factory()
     try:
         user = session.get(User, user_id)
         if user is None:
             raise RuntimeError("Unauthorized MCP request.")
-        facade = FitnessFacade(session, settings, user)
+        facade = FitnessFacade(session, settings, user, base_url=base_url)
         try:
             return await fn(facade)
         except FacadeError as exc:
@@ -74,6 +75,22 @@ def build_mcp_server() -> FastMCP:
     async def get_profile() -> dict[str, Any]:
         """Get the connected account's profile."""
         return await _run(lambda f: f.get_profile())
+
+    @mcp.tool()
+    async def get_connection_status() -> dict[str, Any]:
+        """Show which accounts are connected and whether browser authorization is still needed."""
+        return await _run(lambda f: f.get_connection_status())
+
+    @mcp.tool()
+    async def connect_account(provider: str = "coros", region: str = "en") -> dict[str, Any]:
+        """Start browser authorization for the connected account.
+
+        Returns a sign-in link (authorizationUrl) and instructions. Give
+        the link to the user, have them open it, sign in, and allow
+        access; then retry the original request. Use this when another
+        tool reports that browser authorization is required.
+        """
+        return await _run(lambda f: f.connect_account(provider, region))
 
     @mcp.tool()
     async def list_activities(

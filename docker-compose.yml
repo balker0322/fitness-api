@@ -39,6 +39,7 @@ services:
       - FITNESS_WEB_DATA_DIR=${FITNESS_WEB_DATA_DIR:-/data}
       - FITNESS_WEB_SECRET_KEY=${FITNESS_WEB_SECRET_KEY:-change-me-local-dev}
       - FITNESS_WEB_PROVIDER_MOCK=${FITNESS_WEB_PROVIDER_MOCK:-auto}
+      - FITNESS_WEB_PUBLIC_BASE_URL=${FITNESS_WEB_PUBLIC_BASE_URL:-}
     ports:
       - "${WEB_PORT:-18001}:8000"
     volumes:

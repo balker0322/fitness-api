@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
+
 import pytest
 from fastapi.testclient import TestClient
+from fitness_api.errors import ProviderAuthError
 
 import fitness_web.app as app_module
 import fitness_web.facade as facade_module
+import fitness_web.providers as providers_module
 from fitness_web.app import create_app
 from fitness_web.canonical import WorkoutInput, canonical_to_coros, canonical_to_garmin
 from fitness_web.config import WebSettings
@@ -31,6 +38,7 @@ class FakeCorosProvider:
         }
         self.deleted_hard = False
         self.scheduled = None
+        self.auth_error = False
 
     async def startup(self):
         return None
@@ -42,6 +50,11 @@ class FakeCorosProvider:
         return {"dataList": [{"labelId": "act1", "sportType": 1, "startTimeLocal": "2026-12-01 07:00:00"}]}
 
     async def list_workouts(self, **kwargs):
+        if self.auth_error:
+            raise ProviderAuthError(
+                "COROS MCP rejected the request (401): set "
+                "COROS_MCP_ACCESS_TOKEN (settings.mcp_access_token)."
+            )
         return {
             "workouts": [
                 {"workoutId": wid, "name": w["name"], "sportType": w["sportType"]}
@@ -403,3 +416,151 @@ def test_canonical_translators():
     assert coros["name"] == "Mix"
     assert coros["sportType"] == 1
     assert coros["sections"][1]["repeat"] == 4
+
+
+# -- COROS OAuth browser flow ------------------------------------------------------
+
+
+def _fake_oauth(monkeypatch, captured):
+    async def fake_register(issuer, redirect_uri):
+        captured["issuer"] = issuer
+        captured["redirect_uri"] = redirect_uri
+        return "client-123", None
+
+    async def fake_exchange(issuer, *, code, redirect_uri, client_id, client_secret, code_verifier):
+        captured.update(
+            code=code, verifier=code_verifier, client_id=client_id, redirect_uri=redirect_uri
+        )
+        return {
+            "access_token": "mcp-access",
+            "refresh_token": "mcp-refresh",
+            "expires_in": 3600,
+        }
+
+    monkeypatch.setattr(providers_module, "register_coros_oauth_client", fake_register)
+    monkeypatch.setattr(providers_module, "exchange_coros_oauth_code", fake_exchange)
+
+
+def _oauth_connect(client):
+    res = client.post("/api/connections/coros/oauth/start", json={"region": "en"})
+    assert res.status_code == 200, res.text
+    url = res.json()["authorizationUrl"]
+    qs = parse_qs(urlparse(url).query)
+    cb = client.get(
+        "/api/connections/coros/oauth/callback",
+        params={"code": "code42", "state": qs["state"][0]},
+    )
+    assert cb.status_code == 200, cb.text
+    return url, qs
+
+
+def test_coros_oauth_start_and_callback(client, monkeypatch):
+    captured: dict = {}
+    _fake_oauth(monkeypatch, captured)
+    assert client.post("/api/connections/coros/oauth/start", json={}).status_code == 401
+
+    register(client)
+    url, qs = _oauth_connect(client)
+
+    assert url.startswith("https://mcpus.coros.com/oauth2/authorize?")
+    assert captured["issuer"] == "https://mcpus.coros.com"
+    assert captured["redirect_uri"].endswith("/api/connections/coros/oauth/callback")
+    assert qs["client_id"] == ["client-123"]
+    assert qs["code_challenge_method"] == ["S256"]
+    # PKCE: the verifier used at exchange matches the challenge in the link.
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(captured["verifier"].encode()).digest())
+        .decode()
+        .rstrip("=")
+    )
+    assert challenge == qs["code_challenge"][0]
+    assert captured["code"] == "code42"
+
+    me = client.get("/api/me").json()
+    conn = [c for c in me["connections"] if c["provider"] == "coros"][0]
+    assert conn["mcpAuthorized"] is True
+    assert conn["mcpExpiresAt"]
+
+    replay = client.get(
+        "/api/connections/coros/oauth/callback",
+        params={"code": "code42", "state": qs["state"][0]},
+    )
+    assert replay.status_code == 400
+
+
+def test_coros_mcp_token_refresh_on_use(client, monkeypatch):
+    captured: dict = {}
+    _fake_oauth(monkeypatch, captured)
+
+    async def fake_refresh(web, creds):
+        out = dict(creds)
+        out["mcp_access_token"] = "mcp-access-2"
+        out["mcp_expires_at"] = 9999999999
+        return out
+
+    monkeypatch.setattr(providers_module, "refresh_coros_mcp_token", fake_refresh)
+    seen: dict = {}
+
+    def capturing_build(web, provider_name, creds):
+        seen["creds"] = dict(creds)
+        return FAKES[provider_name]
+
+    monkeypatch.setattr(facade_module, "build_provider", capturing_build)
+
+    register(client)
+    _oauth_connect(client)
+
+    # Force the stored MCP access token to look expired.
+    from fitness_web.providers import decrypt_creds, get_connection
+    from fitness_web.security import encrypt_json
+
+    session = client.app.state.session_factory()
+    settings = client.app.state.settings
+    me = client.get("/api/me").json()
+    conn = get_connection(session, me["id"], "coros")
+    creds = decrypt_creds(settings, conn)
+    creds["mcp_expires_at"] = 1
+    conn.credentials_encrypted = encrypt_json(settings, creds)
+    session.commit()
+    session.close()
+
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+    listed = mcp_tool(client, token, "list_workouts")
+    assert listed["count"] == 1
+    assert seen["creds"]["mcp_access_token"] == "mcp-access-2"
+
+    status = mcp_tool(client, token, "get_connection_status")
+    coros_status = [c for c in status["connections"] if c["provider"] == "coros"][0]
+    assert coros_status["mcpAuthorized"] is True
+
+
+def test_mcp_connect_account_returns_link(client, monkeypatch):
+    async def fake_start(session, web, user, region, redirect_uri):
+        assert redirect_uri.endswith("/api/connections/coros/oauth/callback")
+        return (
+            "https://mcpus.coros.com/oauth2/authorize?state=x",
+            datetime.now(timezone.utc) + timedelta(minutes=10),
+        )
+
+    monkeypatch.setattr(facade_module, "start_coros_oauth", fake_start)
+    register(client)
+    connect(client, "coros")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+    out = mcp_tool(client, token, "connect_account", {})
+    assert out["authorizationUrl"].startswith("https://mcpus.coros.com/oauth2/authorize")
+
+
+def test_coros_auth_error_is_translated(client):
+    FAKES["coros"].auth_error = True
+    register(client)
+    connect(client, "coros")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+    body = mcp_call(
+        client, token, "tools/call", {"name": "list_workouts", "arguments": {}}, rpc_id=9
+    )
+    text = str(body)
+    assert "connect_account" in text
+    assert "settings.mcp_access_token" not in text

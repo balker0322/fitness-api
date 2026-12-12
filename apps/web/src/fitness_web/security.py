@@ -68,6 +68,19 @@ def decrypt_json(settings: WebSettings, blob: str) -> dict[str, Any]:
     return json.loads(data.decode())
 
 
+def encrypt_text(settings: WebSettings, text: str) -> str:
+    return get_fernet(settings).encrypt(text.encode()).decode()
+
+
+def decrypt_text(settings: WebSettings, blob: str) -> str:
+    return get_fernet(settings).decrypt(blob.encode()).decode()
+
+
+def hash_token(token: str) -> str:
+    """SHA-256 hex of a state/nonce token (lookup key, never the secret)."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 # -- passwords -----------------------------------------------------------------
 
 
