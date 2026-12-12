@@ -566,7 +566,7 @@ def test_coros_auth_error_is_translated(client):
     assert "settings.mcp_access_token" not in text
 
 
-def test_oauth_only_coros_workouts_ok_activities_explained(client, monkeypatch):
+def test_oauth_only_coros_serves_workouts_and_activities(client, monkeypatch):
     captured: dict = {}
     _fake_oauth(monkeypatch, captured)
     register(client)
@@ -577,10 +577,9 @@ def test_oauth_only_coros_workouts_ok_activities_explained(client, monkeypatch):
     listed = mcp_tool(client, token, "list_workouts")
     assert listed["count"] == 1
 
-    body = mcp_call(
-        client, token, "tools/call",
-        {"name": "list_activities", "arguments": {}}, rpc_id=11,
-    )
-    text = str(body)
-    assert "workout tools only" in text
-    assert "connect_account" not in text
+    # Activities/profile route through official MCP tools in the library,
+    # so an OAuth-only COROS connection serves them without REST creds.
+    activities = mcp_tool(client, token, "list_activities")
+    assert activities["count"] == 1
+    profile = mcp_tool(client, token, "get_profile")
+    assert "profile" in profile

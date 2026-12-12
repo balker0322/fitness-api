@@ -57,7 +57,14 @@ class CorosSettings:
 
     @property
     def has_credentials(self) -> bool:
-        return bool(self.access_token) or bool(self.email and self.password)
+        # An MCP OAuth token alone is a live credential: without it here,
+        # "auto" mock mode would silently replace real MCP calls with
+        # canned mock responses for OAuth-only connections.
+        return (
+            bool(self.access_token)
+            or bool(self.mcp_access_token)
+            or bool(self.email and self.password)
+        )
 
     @property
     def mock_enabled(self) -> bool:

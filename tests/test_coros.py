@@ -1,7 +1,11 @@
 """COROS provider regression tests (mock mode, new + legacy paths)."""
 
+import asyncio
+
 from fastapi.testclient import TestClient
 
+from fitness_api import CorosProvider, CorosSettings
+from fitness_api.providers.coros.mcp import CorosMcpClient
 from fitness_api.server.main import app
 
 client = TestClient(app)
@@ -166,3 +170,132 @@ def test_workout_delete_not_supported():
 def test_workout_empty_course_rejected():
     r = client.post(f"{P}/workouts", json={"course": {}})
     assert r.status_code == 502
+
+
+# -- MCP-first read operations (official MCP text responses) ---------------------
+# Samples follow the live server formats captured 2026-12-13 (ids sanitized).
+
+
+def _fake_mcp(monkeypatch, texts):
+    async def fake_call(self, name, arguments=None, token_override=None):
+        return {"content": [{"type": "text", "text": texts[name]}], "isError": False}
+
+    monkeypatch.setattr(CorosMcpClient, "call_tool", fake_call)
+
+
+def _mcp_provider():
+    return CorosProvider(CorosSettings(mcp_access_token="test-token", mock_mode="0"))
+
+
+def test_mcp_token_counts_as_credentials_not_mock():
+    assert CorosSettings(mcp_access_token="x").mock_enabled is False
+    assert CorosSettings().mock_enabled is True
+
+
+def test_mcp_profile_parsing(monkeypatch):
+    _fake_mcp(
+        monkeypatch,
+        {
+            "queryUserInfo": (
+                "User Profile Information\n========================\n\n"
+                "Height: 180.0 cm\nWeight: 70.5 kg\nBirthday: 1990-01-02 (Age: 36)\n"
+                "Gender: Female\nNickname: Test Athlete"
+            )
+        },
+    )
+    profile = asyncio.run(_mcp_provider().profile())
+    assert profile["nickName"] == "Test Athlete"
+    assert profile["height"] == 180.0
+    assert profile["weight"] == 70.5
+    assert profile["birthday"] == "1990-01-02"
+    assert profile["age"] == 36
+
+
+def test_mcp_list_activities_parsing_and_paging(monkeypatch):
+    _fake_mcp(
+        monkeypatch,
+        {
+            "querySportRecords": (
+                "Sport Records — 2026-12-07 to 2026-12-13 (2 records)\n"
+                "========================\n\n"
+                "1. Outdoor Run — 2026-12-12\n"
+                "   Location: Some Park\n"
+                "   Start Coordinates: 14.236000, 120.925003\n"
+                "   Time Window: startTimestamp=1797067914 | endTimestamp=1797069300\n"
+                "   Duration: 23:05 | Distance: 2.90 km\n"
+                "   Average Pace: 7:58 /km | Avg HR: 130 bpm | Calories: 205 kcal\n"
+                "   LabelId: 111111111111111111 | SportType: 100\n\n"
+                "2. Outdoor Ride — 2026-12-10\n"
+                "   Duration: 1:02:03 | Distance: 25.50 km\n"
+                "   Average Pace: 2:26 /km | Avg HR: 140 bpm | Calories: 700 kcal\n"
+                "   LabelId: 222222222222222222 | SportType: 200"
+            )
+        },
+    )
+    provider = _mcp_provider()
+    first_page = asyncio.run(provider.list_activities(page=1, size=1))
+    assert first_page["dataList"][0]["labelId"] == "111111111111111111"
+    assert first_page["dataList"][0]["sportType"] == 100
+    assert first_page["dataList"][0]["distance"] == 2900.0
+    assert first_page["dataList"][0]["totalTime"] == 23 * 60 + 5
+    assert first_page["dataList"][0]["avgHr"] == 130
+    assert first_page["dataList"][0]["startTimeLocal"] == "2026-12-12"
+    second_page = asyncio.run(provider.list_activities(page=2, size=1))
+    assert second_page["dataList"][0]["labelId"] == "222222222222222222"
+    assert second_page["dataList"][0]["totalTime"] == 3600 + 123
+
+
+def test_mcp_activity_detail_parsing(monkeypatch):
+    _fake_mcp(
+        monkeypatch,
+        {
+            "getActivityDetail": (
+                "🏃 Outdoor Run Activity Details\n========================================\n\n"
+                "Workout Time: 23:05\nDistance: 2.90 km\nTotal Time: 23:05\n"
+                "Average Pace: 7:58 /km\nAverage Heart Rate: 130 bpm\n"
+                "Average Cadence: 162 spm\nElevation Gain / Loss: 34 m / 29 m\n"
+                "Calories: 205 kcal\nTraining Load: 27"
+            )
+        },
+    )
+    detail = asyncio.run(_mcp_provider().get_activity_detail("111111111111111111", "100"))
+    summary = detail["summary"]
+    assert summary["labelId"] == "111111111111111111"
+    assert summary["sportType"] == 100
+    assert summary["distanceKm"] == 2.9
+    assert summary["averageHeartRate"] == 130
+    assert summary["calories"] == 205
+    assert summary["elevationGain"] == 34.0
+    assert summary["elevationLoss"] == 29.0
+
+
+def test_mcp_summaries_schedule_and_fit_url(monkeypatch):
+    _fake_mcp(
+        monkeypatch,
+        {
+            "queryTrainingLoadAssessment": (
+                "Training Load Assessment\n========================\n\n"
+                "2026-12-13\nComment: Decreasing\nShort-Term Load: 11\n"
+                "Long-Term Load: 33\nLoad Ratio: 0.33"
+            ),
+            "queryTrainingSchedule": (
+                "Training Schedule\n========================\n\n"
+                "2026-12-08\n5.5km Easy Run\nPlan ID: 474540124024258775\n"
+                "idInPlan: 205\nDistance: 5.50 km"
+            ),
+            "queryActivityFitFileDownloadUrls": (
+                "Activity FIT file download URL(s):\n"
+                "1. 111111111111111111_ab12cd.fit\n"
+                "   https://s3.example.invalid/fit/111111111111111111_ab12cd.fit"
+            ),
+        },
+    )
+    provider = _mcp_provider()
+    summaries = asyncio.run(provider.get_summaries("2026-12-07", "2026-12-13"))
+    assert summaries["dayList"][0]["happenDay"] == 20261213
+    assert summaries["dayList"][0]["shortTermLoad"] == 11.0
+    schedule = asyncio.run(provider.get_schedule("2026-12-08", "2026-12-14"))
+    assert schedule["scheduleList"][0]["workoutName"] == "5.5km Easy Run"
+    assert schedule["scheduleList"][0]["planId"] == "474540124024258775"
+    url = asyncio.run(provider.get_activity_download_url("111111111111111111", "fit", "100"))
+    assert url.endswith(".fit")

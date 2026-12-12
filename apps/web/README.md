@@ -18,10 +18,10 @@ your personal MCP URL from the dashboard.
 COROS connects via browser OAuth only: click **Sign in with COROS in
 browser**, log in and allow access at COROS, and fitness-web stores the
 resulting access/refresh tokens (encrypted; refreshed automatically).
-No COROS password is stored. This authorizes COROS's official MCP
-workout tools; activity/profile data (Training Hub REST) is not
-available on a browser-only COROS connection, and the MCP tools say so
-instead of failing with an auth error. If an agent hits a
+No COROS password is stored. Workouts, activities, profile,
+training-load and schedule reads all go through COROS's official MCP
+tools, so a browser-only COROS connection serves the full tool set.
+If an agent hits a
 missing-authorization error it can call the `connect_account` MCP tool
 to get a fresh sign-in link. When the app is reachable under a public
 origin, set `FITNESS_WEB_PUBLIC_BASE_URL` so the OAuth redirect URI

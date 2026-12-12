@@ -18,6 +18,7 @@ import hmac
 import io
 import json
 import logging
+import re
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -408,6 +409,32 @@ class CorosProvider(FitnessProvider):
     ) -> dict[str, Any]:
         if self._mock:
             return _mock_activity_list(page=page, size=size)
+        if self._mcp_available():
+            # Official MCP has no offset paging: fetch size*page most
+            # recent records in range and slice the requested page out.
+            # mode_list has no MCP equivalent and is ignored here.
+            args: dict[str, Any] = {}
+            if start_date:
+                args["startDate"] = _yyyymmdd(start_date)
+            if end_date:
+                args["endDate"] = _yyyymmdd(end_date)
+            if sport_type:
+                try:
+                    args["sportTypeCodes"] = [int(sport_type)]
+                except (TypeError, ValueError):
+                    pass
+            requested = max(page * size, size)
+            args["limit"] = requested
+            text = _mcp_result_text(await self._call_workout_tool("querySportRecords", args))
+            all_items = _parse_sport_records(text)
+            return {
+                "dataList": all_items[(page - 1) * size : page * size],
+                "totalCount": len(all_items),
+                "pageNumber": page,
+                "size": size,
+                "totalPage": page if len(all_items) < requested else page + 1,
+                "source": "mcp",
+            }
         params: dict[str, Any] = {"pageNumber": page, "size": size}
         if start_date:
             params["startDay"] = _yyyymmdd(start_date)
@@ -448,6 +475,18 @@ class CorosProvider(FitnessProvider):
     async def get_activity_detail(self, label_id: str, sport_type: str = "100") -> dict[str, Any]:
         if self._mock:
             return _mock_activity_detail(label_id, sport_type)
+        if self._mcp_available():
+            try:
+                sport_code = int(sport_type)
+            except (TypeError, ValueError):
+                sport_code = None
+            if sport_code is not None:
+                text = _mcp_result_text(
+                    await self._call_workout_tool(
+                        "getActivityDetail", {"labelId": str(label_id), "sportType": sport_code}
+                    )
+                )
+                return _parse_activity_detail(text, str(label_id), sport_code)
         url = self._url("activity/detail/query", {"labelId": label_id, "sportType": sport_type})
         return await self._request("POST", url, headers=self._headers(), json_body={})
 
@@ -457,6 +496,25 @@ class CorosProvider(FitnessProvider):
         api_value = FILE_TYPE_API_VALUES.get(file_type.lower(), file_type)
         if self._mock:
             return f"https://example.invalid/mock/{label_id}.{file_type.lower()}"
+        if self._mcp_available() and file_type.lower() == "fit":
+            try:
+                sport_code = int(sport_type)
+            except (TypeError, ValueError):
+                sport_code = None
+            if sport_code is not None:
+                text = _mcp_result_text(
+                    await self._call_workout_tool(
+                        "queryActivityFitFileDownloadUrls",
+                        {"labelId": str(label_id), "sportType": sport_code},
+                    )
+                )
+                m = re.search(r"https://[^\s|]+", text)
+                if m:
+                    return m.group(0)
+                raise CorosApiError(
+                    "COROS MCP did not return a FIT download URL for this activity",
+                    result=SUCCESS_RESULT,
+                )
         url = self._url(
             "activity/detail/download",
             {"labelId": label_id, "sportType": sport_type, "fileType": api_value},
@@ -723,12 +781,56 @@ class CorosProvider(FitnessProvider):
         return base
 
     async def profile(self) -> Any:
+        if self._mcp_available():
+            text = _mcp_result_text(await self._call_workout_tool("queryUserInfo", {}))
+            kv = _parse_kv_lines(text)
+
+            def _float(key: str) -> float | None:
+                m = re.search(r"[0-9]+(?:\.[0-9]+)?", kv.get(key, ""))
+                return float(m.group(0)) if m else None
+
+            birthday = (kv.get("Birthday") or "").split()[0] if kv.get("Birthday") else None
+            age_m = re.search(r"Age:\s*(\d+)", kv.get("Birthday", ""))
+            return {
+                "nickName": kv.get("Nickname"),
+                "height": _float("Height"),
+                "weight": _float("Weight"),
+                "birthday": birthday or None,
+                "age": int(age_m.group(1)) if age_m else None,
+                "gender": kv.get("Gender"),
+                "source": "mcp",
+            }
         return await self.get_account()
 
     async def get_summaries(self, start_date: str, end_date: str) -> Any:
+        if self._mcp_available():
+            args: dict[str, Any] = {}
+            if start_date:
+                args["startDate"] = _yyyymmdd(start_date)
+            if end_date:
+                args["endDate"] = _yyyymmdd(end_date)
+            text = _mcp_result_text(
+                await self._call_workout_tool("queryTrainingLoadAssessment", args)
+            )
+            return {"dayList": _parse_training_load(text), "source": "mcp"}
         return await self.get_analyse(start_date, end_date)
 
     async def get_schedule(self, start_date: str, end_date: str, **kwargs: Any) -> Any:
+        if self._mcp_available():
+            args = {}
+            if start_date:
+                args["startDate"] = _yyyymmdd(start_date)
+            if end_date:
+                args["endDate"] = _yyyymmdd(end_date)
+            text = _mcp_result_text(
+                await self._call_workout_tool("queryTrainingSchedule", args)
+            )
+            return {
+                "startDate": _yyyymmdd(start_date),
+                "endDate": _yyyymmdd(end_date),
+                "scheduleList": _parse_training_schedule(text),
+                "source": "mcp",
+            }
         return await self.get_training_schedule(
             start_date, end_date, int(kwargs.get("support_rest_exercise", 1))
         )
@@ -737,6 +839,14 @@ class CorosProvider(FitnessProvider):
     # Training Hub REST cannot author workouts; the MCP server can create,
     # edit and schedule them (running/cycling/trail running) but exposes no
     # delete tool — upstream requires deleting workouts in the COROS app.
+
+    def _mcp_available(self) -> bool:
+        """True when read operations should go through official MCP.
+
+        Requires a real MCP token and a non-mock provider; in mock mode
+        the REST mock branches return the synthetic demo data instead.
+        """
+        return bool(self.settings.mcp_access_token) and not self._mock
 
     def _mcp_client(self) -> CorosMcpClient:
         return CorosMcpClient(self.settings, mock=self._mock)
@@ -953,6 +1063,219 @@ async def _s3_put(
 # --------------------------------------------------------------------------
 # Mock data (same shapes as the live API, clearly synthetic)
 # --------------------------------------------------------------------------
+
+
+# -- official MCP text-response parsing ------------------------------------------
+# COROS's MCP server answers read tools with human-formatted text (and the
+# lap-data tools with JSON-as-text) rather than structured JSON, so the
+# MCP-first read methods above parse those formats into REST-like shapes.
+# Samples validated against the live server 2026-12-13.
+
+
+def _mcp_result_text(result: Any) -> str:
+    if isinstance(result, str):
+        return result
+    if isinstance(result, dict):
+        sc = result.get("structuredContent")
+        if isinstance(sc, str):
+            return sc
+        if isinstance(sc, (dict, list)):
+            return json.dumps(sc)
+        parts: list[str] = []
+        for item in result.get("content") or []:
+            if isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        if parts:
+            return "\n".join(parts)
+        if result.get("text"):
+            return str(result["text"])
+    return ""
+
+
+def _parse_kv_lines(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or set(line) <= {"=", "-"}:
+            continue
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            out[key.strip()] = value.strip()
+    return out
+
+
+def _duration_seconds(value: str | None) -> int | None:
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        if ":" not in value:
+            return int(float(value))
+        parts = [int(p) for p in value.split(":")]
+    except ValueError:
+        return None
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return None
+
+
+def _float_search(pattern: str, text: str) -> float | None:
+    m = re.search(pattern, text)
+    if not m:
+        return None
+    try:
+        return float(m.group(1) if m.lastindex else m.group(0))
+    except (IndexError, ValueError):
+        return None
+
+
+def _parse_sport_records(text: str) -> list[dict[str, Any]]:
+    blocks = re.split(r"(?m)^\d+\.\s+", text)
+    records: list[dict[str, Any]] = []
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        title_line = lines[0]
+        m = re.match(r"(.*?)\s+—\s+(\d{4}-\d{2}-\d{2})", title_line)
+        name = m.group(1).strip() if m else None
+        date = m.group(2) if m else None
+        sport_m = re.search(r"Sport\((\d+)\)", title_line)
+        label_m = re.search(r"LabelId:\s*([0-9A-Za-z]+)", block)
+        sporttype_m = re.search(r"SportType:\s*(\d+)", block) or sport_m
+        if not label_m and not sporttype_m:
+            continue  # header / "no records" text
+        kv = _parse_kv_lines(block)
+        dist_km = _float_search(r"Distance:\s*([0-9.]+)\s*km", block)
+        ts_m = re.search(r"startTimestamp=(\d+)", block)
+        start_ts = int(ts_m.group(1)) if ts_m else None
+        if not date and start_ts:
+            date = datetime.fromtimestamp(start_ts, timezone.utc).date().isoformat()
+        dur_raw = re.search(r"Duration:\s*([0-9:.]+)", block)
+        hr_m = re.search(r"Avg HR:\s*(\d+)", block)
+        cal_m = re.search(r"Calories:\s*(\d+)", block)
+        pace_m = re.search(r"Average Pace:\s*([0-9]+:[0-9]+\s*/km|[0-9:.]+)", block)
+        record: dict[str, Any] = {
+            "labelId": label_m.group(1) if label_m else None,
+            "sportType": int(sporttype_m.group(1)) if sporttype_m else None,
+            "name": name,
+            "sportName": name,
+            "startTimeLocal": date,
+            "startTime": start_ts,
+            "startTimestamp": start_ts,
+            "location": kv.get("Location"),
+            "distanceKm": dist_km,
+            "distance": round(dist_km * 1000, 1) if dist_km is not None else None,
+            "totalTime": _duration_seconds(dur_raw.group(1)) if dur_raw else None,
+            "averagePace": pace_m.group(1).strip() if pace_m else kv.get("Average Pace"),
+            "avgHr": int(hr_m.group(1)) if hr_m else None,
+            "calories": int(cal_m.group(1)) if cal_m else None,
+        }
+        records.append(record)
+    return records
+
+
+def _parse_training_load(text: str) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    matches = list(re.finditer(r"(?m)^(\d{4}-\d{2}-\d{2})\s*$", text))
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        kv = _parse_kv_lines(text[m.end() : end])
+
+        def _f(key: str) -> float | None:
+            return _float_search(r"[0-9]+(?:\.[0-9]+)?", kv.get(key, ""))
+
+        entries.append(
+            {
+                "happenDay": int(m.group(1).replace("-", "")),
+                "date": m.group(1),
+                "comment": kv.get("Comment"),
+                "shortTermLoad": _f("Short-Term Load"),
+                "longTermLoad": _f("Long-Term Load"),
+                "loadRatio": _f("Load Ratio"),
+            }
+        )
+    return entries
+
+
+def _parse_training_schedule(text: str) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    matches = list(re.finditer(r"(?m)^(\d{4}-\d{2}-\d{2})\s*$", text))
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        day = m.group(1)
+        current: dict[str, Any] | None = None
+        for raw in text[m.end() : end].splitlines():
+            line = raw.strip()
+            if not line or set(line) <= {"=", "-"}:
+                continue
+            if line.startswith("Plan ID:"):
+                current = {
+                    "happenDay": day.replace("-", ""),
+                    "date": day,
+                    "workoutName": current.get("workoutName") if current else None,
+                    "planId": line.split(":", 1)[1].strip(),
+                }
+                entries.append(current)
+            elif line.startswith("idInPlan:") and current is not None:
+                current["idInPlan"] = line.split(":", 1)[1].strip()
+            elif line.startswith("Distance:") and current is not None:
+                current["distanceKm"] = _float_search(r"[0-9]+(?:\.[0-9]+)?", line)
+            elif ": " not in line:
+                current = {"workoutName": line}
+    return entries
+
+
+def _parse_activity_detail(text: str, label_id: str, sport_code: int) -> dict[str, Any]:
+    kv = _parse_kv_lines(text)
+    title = ""
+    for raw in text.splitlines():
+        if raw.strip() and set(raw.strip()) > {"="}:
+            title = raw.strip()
+            break
+    sport_name = re.sub(r"^[^\w]+", "", title).replace("Activity Details", "").strip() or None
+
+    def _f(key: str) -> float | None:
+        return _float_search(r"[0-9]+(?:\.[0-9]+)?", kv.get(key, ""))
+
+    def _i(key: str) -> int | None:
+        v = _f(key)
+        return int(v) if v is not None else None
+
+    elev = kv.get("Elevation Gain / Loss", "")
+    elev_parts = re.findall(r"[0-9]+(?:\.[0-9]+)?", elev)
+    dist_km = _float_search(r"Distance:\s*([0-9.]+)\s*km", text)
+    summary: dict[str, Any] = {
+        "labelId": label_id,
+        "sportType": sport_code,
+        "name": sport_name,
+        "sportName": sport_name,
+        "workoutTime": kv.get("Workout Time"),
+        "totalTime": _duration_seconds(kv.get("Total Time") or kv.get("Workout Time")),
+        "distanceKm": dist_km,
+        "distance": round(dist_km * 1000, 1) if dist_km is not None else None,
+        "averagePace": kv.get("Average Pace"),
+        "movingAveragePace": kv.get("Moving Average Pace"),
+        "adjustedPace": kv.get("Adjusted Pace"),
+        "bestKilometer": kv.get("Best Kilometer"),
+        "averageHeartRate": _i("Average Heart Rate"),
+        "averageCadence": _f("Average Cadence"),
+        "averageStrideLength": _f("Average Stride Length"),
+        "averagePower": _f("Average Power"),
+        "elevationGain": float(elev_parts[0]) if len(elev_parts) > 0 else None,
+        "elevationLoss": float(elev_parts[1]) if len(elev_parts) > 1 else None,
+        "calories": _i("Calories"),
+        "trainingLoad": _f("Training Load"),
+        "aerobicTE": _f("Aerobic TE"),
+        "anaerobicTE": _f("Anaerobic TE"),
+        "trainingFocus": kv.get("Training Focus"),
+        "performance": kv.get("Performance"),
+    }
+    return {"summary": summary, "metrics": kv, "source": "mcp", "detailText": text}
 
 
 def _mock_account(session: Session) -> dict[str, Any]:
