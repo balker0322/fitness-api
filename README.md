@@ -1,16 +1,17 @@
 # Fitness Watch API Wrapper
 
-A FastAPI gateway over **COROS** and **Garmin Connect** fitness data, with a
-built-in test UI. It is structured as **provider plugins**: each source
-implements one contract (`app/providers/base.py:FitnessProvider`) and gets
-its own router, login, and mock/live mode automatically — adding the next
-provider (Strava, Suunto, Polar…) is a contained change.
+A Python library — with an optional FastAPI server and built-in test UI —
+over **COROS** and **Garmin Connect** fitness data. It is structured as
+**provider plugins**: each source implements one contract
+(`src/fitness_api/providers/base.py:FitnessProvider`) and gets its own
+router, login, and mock/live mode automatically — adding the next provider
+(Strava, Suunto, Polar…) is a contained change.
 
 ```
-app/
+src/fitness_api/
+  __init__.py                # public library API (providers, settings, errors)
   config.py                  # per-provider settings (COROS_*, GARMIN_*)
   errors.py                  # provider-agnostic errors -> HTTP mapping
-  main.py                    # router factory: one generic router per provider
   providers/
     base.py                  # FitnessProvider contract
     __init__.py              # registry (build_providers)
@@ -19,7 +20,9 @@ app/
       mcp.py                 # official COROS MCP (streamable HTTP) proxy
     garmin/
       client.py              # Garmin Connect provider (garminconnect library)
-  static/index.html          # test UI: provider tabs + endpoint cards
+  server/                    # optional FastAPI server (the `server` extra)
+    main.py                  # router factory: one generic router per provider
+    static/index.html        # test UI: provider tabs + endpoint cards
 tests/                       # pytest (mock mode, no network/credentials)
 ```
 
@@ -28,7 +31,8 @@ tests/                       # pytest (mock mode, no network/credentials)
 | | COROS | Garmin Connect |
 |---|---|---|
 | Transport | Unofficial Training Hub REST (`teamapi.*.coros.com`) + official MCP proxy (`mcp.coros.com`) | Unofficial Connect REST via the `garminconnect`/`garth` Python library (SSO OAuth) |
-| Auth | Email/password (MD5) or pasted `accessToken` | Email/password; OAuth tokens persisted to `GARMIN_TOKEN_DIR` |
+| Auth | Email/password (MD5) or pasted `accessToken` | Email/password; OAuth tokens persisted to `GARMIN_TOKEN_DIR` or passed as an inline tokenstore blob |
+| `GARMIN_TOKENSTORE_JSON` | Inline Garmin tokenstore JSON (alternative to `GARMIN_TOKEN_DIR`; for per-user blobs) |
 | Regions | `en` / `eu` / `cn` (`COROS_REGION`) | Global / China (`GARMIN_IS_CN=1`) |
 | Extras | EvoLab analyse, dashboard, HRV/sleep, training schedule, FIT/TCX upload (STS→S3), MCP `tools/list`/`tools/call` | Wellness: daily summary, sleep, HRV, stress, combined stats; rich activity details (laps/charts) |
 
@@ -52,13 +56,44 @@ docker compose up -d --build
 ### Local (uv)
 
 ```bash
-uv sync
+uv sync --extra server
 cp .env.example .env
-uv run uvicorn app.main:app --reload
+uv run uvicorn fitness_api.server:app --reload
 ```
 
 `uv` manages the venv and Python version (≥3.12, pinned in
 `pyproject.toml`/`uv.lock`).
+
+## Library usage (no server)
+
+The same providers are published as the `fitness-api` Python package for
+embedding in your own app — your app then owns users, auth, and credential
+storage, and constructs one provider per connected user. Nothing is stored
+by this library between instances:
+
+```bash
+pip install fitness-api          # or: uv add fitness-api
+```
+
+```python
+from fitness_api import CorosProvider, GarminProvider
+from fitness_api.config import CorosSettings, GarminSettings
+
+# COROS: stateless per request — token comes from your database
+coros = CorosProvider(CorosSettings(region="eu", access_token=user.coros_token))
+activities = await coros.list_activities(page=1, size=20)
+
+# Garmin: pass the user's stored tokenstore blob, persist the refreshed one
+garmin = GarminProvider(GarminSettings(tokenstore_json=user.garmin_blob))
+await garmin.startup()
+profile = await garmin.profile()
+user.garmin_blob = garmin.tokenstore_json
+save(user)
+```
+
+All provider methods are async and raise `ProviderAuthError` /
+`ProviderHttpError` / `ProviderNotSupportedError`, for your app to map.
+Mock mode works per instance via `mock_mode="1"` in settings.
 
 ## Configuration
 
@@ -127,22 +162,23 @@ curl -X POST http://127.0.0.1:8000/api/providers/coros/auth/login \
 
 ## Adding a provider
 
-1. Add a settings dataclass in `app/config.py` (with `mock_enabled` semantics
+1. Add a settings dataclass in `src/fitness_api/config.py` (with `mock_enabled` semantics
    matching the others) and read its env vars in `load_settings()`.
-2. Create `app/providers/<name>/client.py` implementing `FitnessProvider`
+2. Create `src/fitness_api/providers/<name>/client.py` implementing `FitnessProvider`
    (name, display_name, capabilities, login/logout/profile, activities…).
    Raise `ProviderNotSupportedError` for anything the source can't do.
    Add bespoke endpoints via `register_extra_routes(router, ctx)`.
-3. Register it in `app/providers/__init__.py:build_providers`.
-4. Add endpoint cards for it in `app/static/index.html` (`CARDS` config) and
+3. Register it in `src/fitness_api/providers/__init__.py:build_providers`.
+4. Add endpoint cards for it in `src/fitness_api/server/static/index.html` (`CARDS` config) and
    a mock/live section in `.env.example`. Done — routes, status,
    capabilities, and error mapping come from the generic layer.
 
 ## Tests & development
 
 ```bash
+uv sync --extra server  # server extra needed for the TestClient tests
 uv run pytest            # 24 tests, mock mode only (no network)
-uv run uvicorn app.main:app --reload
+uv run uvicorn fitness_api.server:app --reload
 docker compose up -d --build
 docker compose logs -f
 ```

@@ -20,15 +20,18 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from fastapi import Request
+try:  # only required when the optional server extra registers routes
+    from fastapi import Request
+except ImportError:  # library-only install (no server extra)
+    Request = Any  # type: ignore[assignment,misc]
 
-from app.config import GarminSettings
-from app.errors import (
+from fitness_api.config import GarminSettings
+from fitness_api.errors import (
     ProviderApiError,
     ProviderAuthError,
     ProviderHttpError,
 )
-from app.providers.base import FitnessProvider
+from fitness_api.providers.base import FitnessProvider
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +129,7 @@ class GarminProvider(FitnessProvider):
                 "email": self._email or None,
                 "loggedIn": self.logged_in,
                 "tokenDirConfigured": bool(self.settings.token_dir),
+                "tokenstoreJsonConfigured": bool(self.settings.tokenstore_json),
                 "isCn": self.settings.is_cn,
                 "fileTypes": GARMIN_FILE_TYPES,
             }
@@ -170,6 +174,10 @@ class GarminProvider(FitnessProvider):
             return
 
         def _connect() -> Any:
+            if self.settings.tokenstore_json:
+                api = self._make_client()
+                api.login(self.settings.tokenstore_json)
+                return api
             token_dir = self.settings.token_dir
             if token_dir and Path(token_dir).exists() and any(Path(token_dir).iterdir()):
                 api = self._make_client()
@@ -203,6 +211,25 @@ class GarminProvider(FitnessProvider):
         self._api = None
         self._email = ""
         self._reset_mock()
+
+    @property
+    def tokenstore_json(self) -> str:
+        """Current session blob (garminconnect client.dumps()).
+
+        Host apps persist this per user and pass it back via
+        ``GarminSettings(tokenstore_json=...)`` on the next instance —
+        fully stateless from this library's point of view.
+        """
+        if self._api is None:
+            return self.settings.tokenstore_json
+        client = getattr(self._api, "client", None)
+        dumps = getattr(client, "dumps", None) or getattr(self._api, "dumps", None)
+        if dumps is not None:
+            try:
+                return dumps()
+            except Exception:  # noqa: BLE001 - fall back to the configured blob
+                pass
+        return self.settings.tokenstore_json
 
     async def profile(self) -> Any:
         if self._mock:

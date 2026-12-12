@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from app.config import CorosSettings
+from fitness_api.config import CorosSettings
 
 PROTOCOL_VERSION = "2025-03-26"
 

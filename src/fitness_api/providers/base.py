@@ -19,7 +19,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 
-from app.errors import ProviderNotSupportedError
+from fitness_api.errors import ProviderNotSupportedError
 
 
 class FitnessProvider(ABC):

@@ -24,12 +24,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
-from fastapi import Request
+try:  # only required when the optional server extra registers routes
+    from fastapi import Request
+except ImportError:  # library-only install (no server extra)
+    Request = Any  # type: ignore[assignment,misc]
 from pydantic import BaseModel
 
-from app.config import BASE_URL_BY_REGION, CorosSettings
-from app.errors import CorosApiError, CorosAuthError, CorosHttpError
-from app.providers.base import FitnessProvider
+from fitness_api.config import BASE_URL_BY_REGION, CorosSettings
+from fitness_api.errors import CorosApiError, CorosAuthError, CorosHttpError
+from fitness_api.providers.base import FitnessProvider
 
 SUCCESS_RESULT = "0000"
 

@@ -22,18 +22,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from app.config import BASE_URL_BY_REGION, load_settings
-from app.errors import (
+from fitness_api.config import BASE_URL_BY_REGION, load_settings
+from fitness_api.errors import (
     ProviderApiError,
     ProviderAuthError,
     ProviderHttpError,
     ProviderNotSupportedError,
 )
-from app.providers import build_providers
-from app.providers.base import FitnessProvider
-from app.providers.coros.client import FILE_TYPE_API_VALUES, SPORT_TYPE_API_VALUES
-from app.providers.coros.mcp import CorosMcpClient, McpError
-from app.providers.garmin.client import GARMIN_FILE_TYPES
+from fitness_api.providers import build_providers
+from fitness_api.providers.base import FitnessProvider
+from fitness_api.providers.coros.client import FILE_TYPE_API_VALUES, SPORT_TYPE_API_VALUES
+from fitness_api.providers.coros.mcp import CorosMcpClient, McpError
+from fitness_api.providers.garmin.client import GARMIN_FILE_TYPES
 
 logger = logging.getLogger("fitness-watch-api")
 

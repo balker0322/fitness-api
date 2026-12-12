@@ -7,10 +7,10 @@ router factory in ``app.main`` and the UI pick it up from this registry.
 
 from __future__ import annotations
 
-from app.config import AppSettings
-from app.providers.base import FitnessProvider
-from app.providers.coros.client import CorosProvider
-from app.providers.garmin.client import GarminProvider
+from fitness_api.config import AppSettings
+from fitness_api.providers.base import FitnessProvider
+from fitness_api.providers.coros.client import CorosProvider
+from fitness_api.providers.garmin.client import GarminProvider
 
 PROVIDER_CLASSES: dict[str, type[FitnessProvider]] = {
     CorosProvider.name: CorosProvider,

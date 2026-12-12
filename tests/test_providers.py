@@ -2,7 +2,7 @@
 
 from fastapi.testclient import TestClient
 
-from app.main import app
+from fitness_api.server.main import app
 
 client = TestClient(app)
 

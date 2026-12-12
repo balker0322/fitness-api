@@ -2,7 +2,7 @@
 
 from fastapi.testclient import TestClient
 
-from app.main import app
+from fitness_api.server.main import app
 
 client = TestClient(app)
 P = "/api/providers/garmin"
@@ -123,7 +123,7 @@ def test_delete_activity_mock():
 
 def test_mock_enabled_with_empty_token_dir(tmp_path):
     """Regression: an existing-but-empty GARMIN_TOKEN_DIR must still mock."""
-    from app.config import GarminSettings
+    from fitness_api.config import GarminSettings
 
     empty = tmp_path / "tokens"; empty.mkdir()
     assert GarminSettings(token_dir=str(empty)).mock_enabled is True
@@ -135,8 +135,8 @@ def test_garmin_by_date_kwarg_name():
     """Regression: garminconnect uses activitytype= (no underscore)."""
     import asyncio
 
-    from app.config import GarminSettings
-    from app.providers.garmin.client import GarminProvider
+    from fitness_api.config import GarminSettings
+    from fitness_api.providers.garmin.client import GarminProvider
 
     class FakeApi:
         def __init__(self):

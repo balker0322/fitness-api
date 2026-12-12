@@ -72,6 +72,10 @@ class GarminSettings:
     # Directory where garminconnect persists OAuth tokens between restarts.
     # Empty = in-memory only (re-login with email/password on every start).
     token_dir: str = ""
+    # Inline tokenstore JSON (garminconnect client.dumps() output). Preferred
+    # for library/host-app use: the host stores one blob per user and passes
+    # it in — no server-side token files needed.
+    tokenstore_json: str = ""
     # China-region accounts authenticate against garmin.cn instead of garmin.com.
     is_cn: bool = False
 
@@ -81,6 +85,8 @@ class GarminSettings:
 
     @property
     def has_tokens(self) -> bool:
+        if self.tokenstore_json:
+            return True
         # A configured-but-empty token dir (e.g. fresh Docker volume) is not a session.
         if not self.token_dir:
             return False
@@ -131,6 +137,7 @@ def _load_garmin(env: dict[str, str]) -> GarminSettings:
         password=env.get("GARMIN_PASSWORD", ""),
         mock_mode=env.get("GARMIN_MOCK", "auto").strip().lower() or "auto",
         token_dir=env.get("GARMIN_TOKEN_DIR", "").strip(),
+        tokenstore_json=env.get("GARMIN_TOKENSTORE_JSON", "").strip(),
         is_cn=env.get("GARMIN_IS_CN", "").strip().lower() in ("1", "true", "yes"),
     )
 

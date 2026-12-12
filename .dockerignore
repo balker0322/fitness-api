@@ -5,6 +5,7 @@ __pycache__
 .git
 tests
 *.md
+!README.md
 Dockerfile
 docker-compose.yml
 .DS_Store
