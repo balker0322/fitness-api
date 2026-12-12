@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -31,6 +32,12 @@ MOCK_TOOLS = [
     {"name": "querySleepHrv", "description": "[mock] Sleep HRV.", "inputSchema": {"type": "object", "properties": {"days": {"type": "integer"}}}},
     {"name": "queryFitnessAssessmentOverview", "description": "[mock] VO2max / race predictions.", "inputSchema": {"type": "object"}},
     {"name": "queryTrainingSchedule", "description": "[mock] Scheduled workouts.", "inputSchema": {"type": "object", "properties": {"startDate": {"type": "string"}, "endDate": {"type": "string"}}}},
+    {"name": "queryWorkoutLibrary", "description": "[mock] Workouts saved in the library.", "inputSchema": {"type": "object", "properties": {"sportType": {"type": "integer"}, "courseType": {"type": "string"}}}},
+    {"name": "queryWorkoutDetails", "description": "[mock] Workout content by id.", "inputSchema": {"type": "object", "properties": {"workoutId": {"type": "string"}}, "required": ["workoutId"]}},
+    {"name": "createSingleWorkout", "description": "[mock] Create a workout in the library.", "inputSchema": {"type": "object", "properties": {"course": {"type": "object"}}, "required": ["course"]}},
+    {"name": "updateWorkoutDetails", "description": "[mock] Edit a library workout.", "inputSchema": {"type": "object", "properties": {"workoutId": {"type": "string"}, "course": {"type": "object"}}, "required": ["workoutId", "course"]}},
+    {"name": "scheduleWorkout", "description": "[mock] Schedule a library workout on a date.", "inputSchema": {"type": "object", "properties": {"workoutId": {"type": "string"}, "date": {"type": "string"}}, "required": ["workoutId", "date"]}},
+    {"name": "createScheduledWorkout", "description": "[mock] Create a workout directly on a date.", "inputSchema": {"type": "object", "properties": {"date": {"type": "string"}, "course": {"type": "object"}}, "required": ["date", "course"]}},
     {"name": "queryRecoveryStatus", "description": "[mock] Current recovery.", "inputSchema": {"type": "object"}},
 ]
 
@@ -59,7 +66,12 @@ class CorosMcpClient:
 
     async def discovery(self) -> dict[str, Any]:
         """Fetch OAuth protected-resource metadata, if published."""
-        origin = self.settings.mcp_url.split("/mcp")[0]
+        parts = urlsplit(self.settings.mcp_url)
+        origin = (
+            f"{parts.scheme}://{parts.netloc}"
+            if parts.scheme and parts.netloc
+            else self.settings.mcp_url
+        )
         url = f"{origin}/.well-known/oauth-protected-resource"
         if self._mock:
             return {"url": url, "mock": True, "note": "Mock mode: discovery skipped."}

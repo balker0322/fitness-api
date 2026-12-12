@@ -183,6 +183,19 @@ class TokenRequest(BaseModel):
     region: str | None = None
 
 
+class WorkoutCreateRequest(BaseModel):
+    course: dict[str, Any]
+    date: str | None = None
+
+
+class WorkoutUpdateRequest(BaseModel):
+    course: dict[str, Any]
+
+
+class WorkoutScheduleRequest(BaseModel):
+    date: str
+
+
 # ---------------------------------------------------------------------------
 # Generic per-provider router (built from the FitnessProvider contract)
 # ---------------------------------------------------------------------------
@@ -391,6 +404,43 @@ def build_provider_router(
         if not content:
             return JSONResponse(status_code=422, content={"detail": "Uploaded file is empty."})
         return await provider.upload_activity(content, file.filename or "activity.fit")
+
+    @router.get("/workouts")
+    async def list_workouts(
+        request: Request, sportType: int | None = None, courseType: str | None = None
+    ) -> Any:
+        apply(request)
+        return await provider.list_workouts(sport_type=sportType, course_type=courseType)
+
+    @router.post("/workouts")
+    async def create_workout(request: Request, body: WorkoutCreateRequest) -> Any:
+        apply(request)
+        return await provider.create_workout(body.course, date=body.date)
+
+    @router.get("/workouts/{workout_id}")
+    async def get_workout(request: Request, workout_id: str) -> Any:
+        apply(request)
+        return await provider.get_workout(workout_id)
+
+    @router.put("/workouts/{workout_id}")
+    async def update_workout(
+        request: Request, workout_id: str, body: WorkoutUpdateRequest
+    ) -> Any:
+        apply(request)
+        return await provider.update_workout(workout_id, body.course)
+
+    @router.post("/workouts/{workout_id}/schedule")
+    async def schedule_workout(
+        request: Request, workout_id: str, body: WorkoutScheduleRequest
+    ) -> Any:
+        apply(request)
+        return await provider.schedule_workout(workout_id, body.date)
+
+    @router.delete("/workouts/{workout_id}")
+    async def delete_workout(request: Request, workout_id: str) -> Any:
+        apply(request)
+        await provider.delete_workout(workout_id)
+        return {"ok": True, "workoutId": workout_id}
 
     provider.register_extra_routes(router, ctx)
     return router

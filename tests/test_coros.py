@@ -122,3 +122,47 @@ def test_ui_served():
     r = client.get("/")
     assert r.status_code == 200
     assert "COROS" in r.text
+
+
+def test_workouts_mock_crud():
+    names = [t["name"] for t in client.get(f"{P}/mcp/tools").json()["tools"]]
+    assert "createSingleWorkout" in names
+    assert "createScheduledWorkout" in names
+
+    course = {"name": "Threshold 5x1k", "sportType": 1, "sections": []}
+    r = client.get(f"{P}/workouts")
+    assert r.status_code == 200 and r.json()["mock"] is True
+    r = client.get(f"{P}/workouts", params={"sportType": 1, "courseType": "custom"})
+    assert r.status_code == 200 and r.json()["mock"] is True
+
+    r = client.post(f"{P}/workouts", json={"course": course})
+    assert r.status_code == 200 and r.json()["mock"] is True
+    assert "createSingleWorkout" in r.json()["content"][0]["text"]
+
+    # With a date, creation schedules the workout instead of saving to the library.
+    r = client.post(f"{P}/workouts", json={"course": course, "date": "20261220"})
+    assert r.status_code == 200
+    assert "createScheduledWorkout" in r.json()["content"][0]["text"]
+
+    r = client.get(f"{P}/workouts/12345")
+    assert r.status_code == 200 and r.json()["mock"] is True
+
+    r = client.put(f"{P}/workouts/12345", json={"course": course})
+    assert r.status_code == 200
+    assert "updateWorkoutDetails" in r.json()["content"][0]["text"]
+
+    r = client.post(f"{P}/workouts/12345/schedule", json={"date": "20261220"})
+    assert r.status_code == 200
+    assert "scheduleWorkout" in r.json()["content"][0]["text"]
+
+
+def test_workout_delete_not_supported():
+    # Upstream COROS MCP has no delete tool; deletion happens in the COROS app.
+    r = client.delete(f"{P}/workouts/12345")
+    assert r.status_code == 501
+    assert "COROS app" in r.json()["detail"]
+
+
+def test_workout_empty_course_rejected():
+    r = client.post(f"{P}/workouts", json={"course": {}})
+    assert r.status_code == 502

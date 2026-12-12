@@ -31,12 +31,24 @@ except ImportError:  # library-only install (no server extra)
 from pydantic import BaseModel
 
 from fitness_api.config import BASE_URL_BY_REGION, CorosSettings
-from fitness_api.errors import CorosApiError, CorosAuthError, CorosHttpError
+from fitness_api.errors import (
+    CorosApiError,
+    CorosAuthError,
+    CorosHttpError,
+    ProviderNotSupportedError,
+)
+from fitness_api.providers.coros.mcp import CorosMcpClient, McpError
 from fitness_api.providers.base import FitnessProvider
 
 SUCCESS_RESULT = "0000"
 
 logger = logging.getLogger(__name__)
+
+
+def _require_course(course: Any) -> dict[str, Any]:
+    if not isinstance(course, dict) or not course:
+        raise CorosApiError("workout 'course' must be a non-empty object.")
+    return course
 
 
 class ImportListRequest(BaseModel):
@@ -210,6 +222,8 @@ class CorosProvider(FitnessProvider):
         "dashboard": True,
         "private_profile": True,
         "mcp": True,
+        "workouts": True,
+        "delete_workout": False,
         "token_auth": True,
     }
 
@@ -717,6 +731,72 @@ class CorosProvider(FitnessProvider):
     async def get_schedule(self, start_date: str, end_date: str, **kwargs: Any) -> Any:
         return await self.get_training_schedule(
             start_date, end_date, int(kwargs.get("support_rest_exercise", 1))
+        )
+
+    # -- scheduled workouts via the official COROS MCP -------------------------
+    # Training Hub REST cannot author workouts; the MCP server can create,
+    # edit and schedule them (running/cycling/trail running) but exposes no
+    # delete tool — upstream requires deleting workouts in the COROS app.
+
+    def _mcp_client(self) -> CorosMcpClient:
+        return CorosMcpClient(self.settings, mock=self._mock)
+
+    async def _call_workout_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        try:
+            return await self._mcp_client().call_tool(name, arguments)
+        except McpError as exc:
+            if exc.status == 401:
+                raise CorosAuthError(
+                    "COROS MCP rejected the request (401): scheduled workouts need an "
+                    "MCP OAuth token. Authorize once with an MCP client and set "
+                    "COROS_MCP_ACCESS_TOKEN (settings.mcp_access_token)."
+                ) from exc
+            raise CorosHttpError(
+                f"COROS MCP tool '{name}' failed: {exc.message}", status=exc.status
+            ) from exc
+
+    async def list_workouts(
+        self, sport_type: int | None = None, course_type: str | None = None
+    ) -> Any:
+        arguments: dict[str, Any] = {}
+        if sport_type is not None:
+            arguments["sportType"] = int(sport_type)
+        if course_type:
+            arguments["courseType"] = course_type
+        return await self._call_workout_tool("queryWorkoutLibrary", arguments)
+
+    async def get_workout(self, workout_id: str) -> Any:
+        return await self._call_workout_tool(
+            "queryWorkoutDetails", {"workoutId": str(workout_id)}
+        )
+
+    async def create_workout(
+        self, course: dict[str, Any], *, date: str | None = None
+    ) -> Any:
+        _require_course(course)
+        if date:
+            return await self._call_workout_tool(
+                "createScheduledWorkout", {"date": date, "course": course}
+            )
+        return await self._call_workout_tool("createSingleWorkout", {"course": course})
+
+    async def update_workout(self, workout_id: str, course: dict[str, Any]) -> Any:
+        _require_course(course)
+        return await self._call_workout_tool(
+            "updateWorkoutDetails", {"workoutId": str(workout_id), "course": course}
+        )
+
+    async def schedule_workout(self, workout_id: str, date: str) -> Any:
+        if not date:
+            raise CorosApiError("schedule_workout requires a date (yyyyMMdd).")
+        return await self._call_workout_tool(
+            "scheduleWorkout", {"workoutId": str(workout_id), "date": date}
+        )
+
+    async def delete_workout(self, workout_id: str) -> None:
+        raise ProviderNotSupportedError(
+            "COROS does not allow deleting workouts via MCP — delete it in the COROS app.",
+            capability="delete_workout",
         )
 
     async def get_download_url(

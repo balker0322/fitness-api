@@ -182,6 +182,26 @@ const CARDS = {
     { id: "schedule", title: "Training schedule", desc: "Training calendar entries for a date range.",
       method: "GET", path: "/training/schedule", upstream: "training/schedule/query",
       fields: [F.startD, F.endD, { k: "rest", label: "supportRestExercise", type: "number", value: "1" }] },
+    { id: "workouts", title: "Scheduled workouts — library", desc: "Workouts saved in the COROS library (official MCP queryWorkoutLibrary). Needs COROS_MCP_ACCESS_TOKEN on the server.",
+      method: "GET", path: "/workouts", upstream: "MCP queryWorkoutLibrary",
+      fields: [{ k: "sportType", label: "sportType (1 run, 2 cycling, 3 swim, 4 strength, 5 trail)", type: "number", half: true },
+               { k: "courseType", label: "courseType (official/custom/mcp)", type: "text", half: true, ph: "all" }] },
+    { id: "workoutDetail", title: "Scheduled workout — details", desc: "One library workout by id (MCP queryWorkoutDetails).",
+      method: "GET", path: "/workouts/{workoutId}", upstream: "MCP queryWorkoutDetails",
+      fields: [{ k: "workoutId", label: "workoutId", type: "text", ph: "from workout list" }] },
+    { id: "workoutCreate", title: "Create scheduled workout", desc: "Create a workout (MCP createSingleWorkout); with a date it goes straight on the calendar instead (createScheduledWorkout, today…+90d). Running/cycling/trail only. Needs COROS_MCP_ACCESS_TOKEN.",
+      method: "POST", path: "/workouts", upstream: "MCP createSingleWorkout · createScheduledWorkout",
+      fields: [{ k: "course", label: "course (JSON object: name, sport, sections, targets)", type: "textarea", value: "{}" },
+               { k: "date", label: "date yyyyMMdd (optional — schedules instead of library)", type: "text", ph: "leave empty for library" }] },
+    { id: "workoutUpdate", title: "Update scheduled workout", desc: "Replace a library workout's full content (MCP updateWorkoutDetails). There is no delete: remove workouts in the COROS app.",
+      method: "PUT", path: "/workouts/{workoutId}", upstream: "MCP updateWorkoutDetails",
+      fields: [{ k: "workoutId", label: "workoutId", type: "text", half: true },
+               { k: "course", label: "course (JSON object)", type: "textarea", value: "{}" }] },
+    { id: "workoutSchedule", title: "Schedule workout on a date", desc: "Put an existing library workout on the calendar (MCP scheduleWorkout, today…+90d).",
+      method: "POST", path: "/workouts/{workoutId}/schedule", upstream: "MCP scheduleWorkout",
+      fields: [{ k: "workoutId", label: "workoutId", type: "text", half: true },
+               { k: "date", label: "date (yyyyMMdd)", type: "text", half: true, ph: "20261220" }],
+      buttons: [{ key: "workoutSchedule", label: "Schedule" }] },
     { id: "private", title: "Private profile", desc: "Training Hub dashboard layout preferences (presentation config, not training data).",
       method: "GET", path: "/profile/private", upstream: "profile/private/query", fields: [] },
     { id: "uploads", title: "Imports & upload", desc: "List FIT/TCX import jobs, upload a new file (STS → S3 → import), or remove an import.",
@@ -253,6 +273,12 @@ function qs(params) {
   const s = p.toString(); return s ? "?" + s : "";
 }
 const actPath = (card, suffix) => `${B()}/activities/${encodeURIComponent(f(card, "activityId"))}${suffix}`;
+function parseCourse(c) { try { return JSON.parse(f(c, "course") || "{}"); } catch { return { _parseError: "course field is not valid JSON" }; } }
+function workoutBody(c, withDate) {
+  const body = { course: parseCourse(c) };
+  if (withDate && f(c, "date")) body.date = f(c, "date");
+  return body;
+}
 
 const BUILDERS = {
   me: () => ({ method: "GET", path: `${B()}/auth/me` }),
@@ -269,6 +295,11 @@ const BUILDERS = {
   dlFile: (c) => ({ method: "GET", path: actPath(c, "/download") + qs({ sportType: f(c, "sportType"), fileType: f(c, "fileType") || "fit" }),
                     blob: true, filename: `${f(c, "activityId") || "activity"}.${f(c, "fileType") || "fit"}` }),
   deleteAct: (c) => ({ method: "DELETE", path: actPath(c, "") }),
+  workouts: (c) => ({ method: "GET", path: `${B()}/workouts` + qs({ sportType: f(c, "sportType"), courseType: f(c, "courseType") }) }),
+  workoutDetail: (c) => ({ method: "GET", path: `${B()}/workouts/${encodeURIComponent(f(c, "workoutId"))}` }),
+  workoutCreate: (c) => ({ method: "POST", path: `${B()}/workouts`, json: workoutBody(c, true) }),
+  workoutUpdate: (c) => ({ method: "PUT", path: `${B()}/workouts/${encodeURIComponent(f(c, "workoutId"))}`, json: workoutBody(c, false) }),
+  workoutSchedule: (c) => ({ method: "POST", path: `${B()}/workouts/${encodeURIComponent(f(c, "workoutId"))}/schedule`, json: { date: f(c, "date") } }),
   analyse: (c) => ({ method: "GET", path: `${B()}/analyse` + qs({ startDay: ymd(f(c, "start")), endDay: ymd(f(c, "end")) }) }),
   dayDetail: (c) => {
     const p = { startDay: ymd(f(c, "start")), endDay: ymd(f(c, "end")) };
@@ -434,8 +465,9 @@ document.addEventListener("click", async (ev) => {
   if (!BUILDERS[key]) { render(cardEl, { status: 0, ms: 0, body: `UI bug: no builder for "${key}"`, ok: false }); return; }
   const spec = BUILDERS[key](cardEl);
   if (spec.needsFile) { render(cardEl, { status: 422, ms: 0, body: "Choose a .fit/.tcx/.gpx file first.", ok: false }); return; }
-  if (key === "mcpCall" && spec.json.arguments && spec.json.arguments._parseError) {
-    render(cardEl, { status: 422, ms: 0, body: "Arguments JSON parse error: " + spec.json.arguments._parseError, ok: false });
+  const parseErr = spec.json && ((spec.json.arguments || {})._parseError || (spec.json.course || {})._parseError);
+  if (parseErr) {
+    render(cardEl, { status: 422, ms: 0, body: "JSON parse error: " + parseErr, ok: false });
     return;
   }
   const body = await request(cardEl, spec);

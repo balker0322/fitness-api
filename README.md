@@ -49,6 +49,18 @@ All methods are async. Failures raise `ProviderAuthError` (401),
 map them to your own responses. For tests, set `mock_mode="1"` in settings
 to run against built-in fake data (no network, no credentials).
 
+Scheduled workouts (COROS only, via the official COROS MCP — needs an MCP OAuth token in `COROS_MCP_ACCESS_TOKEN` / `settings.mcp_access_token`):
+
+```python
+await coros.create_workout(course)                    # save to the workout library
+await coros.create_workout(course, date="20261220")   # straight onto the calendar
+await coros.update_workout(workout_id, course)
+await coros.schedule_workout(workout_id, "20261220")
+workouts = await coros.list_workouts(sport_type=1)
+```
+
+`course` is the MCP workout object (name, sport, sections, targets) — see the [official MCP tool guide](https://github.com/coroslab/COROS-MCP/blob/main/docs/en/tools.md#training-plans-and-workouts). Upstream has no delete tool: `delete_workout` returns 501 (delete in the COROS app). Garmin scheduled-workout authoring is not wrapped (501).
+
 ## Optional HTTP server
 
 The same library ships a FastAPI server with a browser test UI:

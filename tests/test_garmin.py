@@ -156,3 +156,10 @@ def test_garmin_by_date_kwarg_name():
     )
     assert fake.seen == {"startdate": "2026-01-01", "enddate": "2026-01-31", "activitytype": "running"}
     assert out["dataList"][0]["activityId"] == 1
+
+
+def test_workouts_not_supported():
+    # Scheduled-workout authoring is COROS-MCP-only in this wrapper.
+    assert client.get(f"{P}/workouts").status_code == 501
+    assert client.post(f"{P}/workouts", json={"course": {"name": "x"}}).status_code == 501
+    assert client.delete(f"{P}/workouts/1").status_code == 501

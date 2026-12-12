@@ -147,6 +147,46 @@ class FitnessProvider(ABC):
             capability="schedule",
         )
 
+    # -- scheduled workouts (content that syncs to the watch) -------------------
+
+    async def list_workouts(self, **kwargs: Any) -> Any:
+        raise ProviderNotSupportedError(
+            f"{self.display_name} does not expose scheduled workouts here.",
+            capability="workouts",
+        )
+
+    async def get_workout(self, workout_id: str) -> Any:
+        raise ProviderNotSupportedError(
+            f"{self.display_name} does not expose scheduled workouts here.",
+            capability="workouts",
+        )
+
+    async def create_workout(
+        self, course: dict[str, Any], *, date: str | None = None
+    ) -> Any:
+        raise ProviderNotSupportedError(
+            f"{self.display_name} cannot create scheduled workouts via this wrapper.",
+            capability="create_workout",
+        )
+
+    async def update_workout(self, workout_id: str, course: dict[str, Any]) -> Any:
+        raise ProviderNotSupportedError(
+            f"{self.display_name} cannot update scheduled workouts via this wrapper.",
+            capability="update_workout",
+        )
+
+    async def schedule_workout(self, workout_id: str, date: str) -> Any:
+        raise ProviderNotSupportedError(
+            f"{self.display_name} cannot schedule workouts via this wrapper.",
+            capability="schedule_workout",
+        )
+
+    async def delete_workout(self, workout_id: str) -> None:
+        raise ProviderNotSupportedError(
+            f"{self.display_name} workouts cannot be deleted via this wrapper.",
+            capability="delete_workout",
+        )
+
     # -- uploads ---------------------------------------------------------------------
 
     async def upload_activity(self, file_bytes: bytes, filename: str) -> Any:
