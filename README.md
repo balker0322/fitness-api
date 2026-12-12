@@ -5,8 +5,10 @@ provider class per source; your app owns users, auth, and credential storage,
 and constructs one provider per connected user.
 
 ```bash
-pip install fitness-api
+pip install "fitness-api @ git+https://github.com/balker0322/fitness-api.git"
 ```
+
+(Once published to PyPI this becomes simply `pip install fitness-api`.)
 
 ## Quick start
 
@@ -52,7 +54,7 @@ to run against built-in fake data (no network, no credentials).
 The same library ships a FastAPI server with a browser test UI:
 
 ```bash
-pip install "fitness-api[server]"
+pip install "fitness-api[server] @ git+https://github.com/balker0322/fitness-api.git"
 uvicorn fitness_api.server:app        # http://127.0.0.1:8000
 ```
 
