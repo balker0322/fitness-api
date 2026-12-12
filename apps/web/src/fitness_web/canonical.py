@@ -1,0 +1,365 @@
+"""Canonical workout representation + provider translators.
+
+The MCP facade exposes ONE workout shape to agents, regardless of which
+provider is connected. Internally it translates to/from:
+
+- Garmin: garminconnect workout-service JSON (via garminconnect.workout
+  builder models, so payloads match what Garmin accepts).
+- COROS: the official-MCP ``course`` object (name/sportType/sections).
+  COROS does not publish a full JSON schema for ``course``; the builder
+  below is isolated in ``canonical_to_coros`` so it can be adjusted in
+  one place. Parsing native COROS courses back is deliberately generic
+  (key-tolerant) for the same reason.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+Sport = Literal[
+    "running", "cycling", "trail_running", "swimming", "strength", "walking", "hiking", "other"
+]
+StepKind = Literal["duration", "distance", "lap", "open"]
+
+
+class StepInput(BaseModel):
+    kind: StepKind = "duration"
+    duration_seconds: float | None = None
+    distance_meters: float | None = None
+    # warmup | interval | recovery | cooldown | rest | active
+    intensity: str | None = None
+
+
+class SegmentInput(BaseModel):
+    name: str | None = None
+    repeat: int = Field(default=1, ge=1, le=100)
+    steps: list[StepInput] = Field(min_length=1)
+
+
+class WorkoutInput(BaseModel):
+    name: str = Field(min_length=1)
+    sport: Sport = "running"
+    description: str | None = None
+    segments: list[SegmentInput] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check_steps(self) -> "WorkoutInput":
+        for seg in self.segments:
+            for step in seg.steps:
+                if step.kind == "duration" and not step.duration_seconds:
+                    raise ValueError("duration steps require duration_seconds")
+                if step.kind == "distance" and not step.distance_meters:
+                    raise ValueError("distance steps require distance_meters")
+        return self
+
+
+# -- sport mappings ---------------------------------------------------------------
+
+COROS_SPORT_CODES = {"running": 1, "cycling": 2, "swimming": 3, "strength": 4, "trail_running": 5}
+COROS_CODE_SPORTS = {v: k for k, v in COROS_SPORT_CODES.items()}
+
+GARMIN_KEY_SPORTS = {
+    "running": "running",
+    "cycling": "cycling",
+    "swimming": "swimming",
+    "walking": "walking",
+    "hiking": "hiking",
+    "strength_training": "strength",
+    "strength": "strength",
+    "trail_running": "trail_running",
+    "multi_sport": "other",
+}
+GARMIN_SPORT_KEYS = {
+    "running": "running",
+    "cycling": "cycling",
+    "trail_running": "trail_running",
+    "swimming": "swimming",
+    "strength": "strength_training",
+    "walking": "walking",
+    "hiking": "hiking",
+    "other": "multi_sport",
+}
+
+
+def canonical_sport_from_garmin_key(key: Any) -> str:
+    return GARMIN_KEY_SPORTS.get(str(key or "").lower(), "other")
+
+
+def canonical_sport_from_coros_code(code: Any) -> str:
+    try:
+        return COROS_CODE_SPORTS.get(int(code), "other")  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        text = str(code or "").lower()
+        return text if text in COROS_SPORT_CODES else "other"
+
+
+# -- canonical -> Garmin ------------------------------------------------------------
+
+
+def _garmin_sport_type(sport: str) -> dict[str, Any]:
+    from garminconnect.workout import SportType
+
+    key = GARMIN_SPORT_KEYS.get(sport, "multi_sport")
+    enum_name = {
+        "running": "RUNNING",
+        "cycling": "CYCLING",
+        "trail_running": "RUNNING",
+        "swimming": "SWIMMING",
+        "walking": "WALKING",
+        "hiking": "HIKING",
+        "strength_training": "STRENGTH_TRAINING",
+    }.get(key, "MULTI_SPORT")
+    sport_id = getattr(SportType, enum_name, None)
+    if sport_id is None:  # enum members are ints in garminconnect.workout
+        sport_id = {"running": 1, "cycling": 2, "swimming": 5}.get(key, 1)
+    return {"sportTypeId": int(sport_id), "sportTypeKey": key}
+
+
+def _garmin_step(step: StepInput, order: int):
+    from garminconnect.workout import (
+        ExecutableStep,
+        create_cooldown_step,
+        create_distance_interval_step,
+        create_interval_step,
+        create_recovery_step,
+        create_warmup_step,
+    )
+
+    if step.kind == "distance":
+        return create_distance_interval_step(float(step.distance_meters or 0), order)
+    if step.kind in ("lap", "open"):
+        return ExecutableStep(
+            stepOrder=order,
+            stepType={"stepTypeId": 3, "stepTypeKey": "interval", "displayOrder": 3},
+            endCondition={"conditionTypeId": 2, "conditionTypeKey": "lap.button", "displayOrder": 2},
+            endConditionValue=None,
+            targetType={
+                "workoutTargetTypeId": 1,
+                "workoutTargetTypeKey": "no.target",
+                "displayOrder": 1,
+            },
+        )
+    seconds = float(step.duration_seconds or 0)
+    intensity = (step.intensity or "").lower()
+    if intensity == "warmup":
+        return create_warmup_step(seconds, order)
+    if intensity == "cooldown":
+        return create_cooldown_step(seconds, order)
+    if intensity in ("recovery", "rest"):
+        return create_recovery_step(seconds, order)
+    return create_interval_step(seconds, order)
+
+
+def canonical_to_garmin(w: WorkoutInput) -> dict[str, Any]:
+    from garminconnect.workout import (
+        CyclingWorkout,
+        HikingWorkout,
+        RunningWorkout,
+        StrengthWorkout,
+        SwimmingWorkout,
+        WalkingWorkout,
+        WorkoutSegment,
+        create_repeat_group,
+    )
+
+    classes = {
+        "running": RunningWorkout,
+        "trail_running": RunningWorkout,
+        "cycling": CyclingWorkout,
+        "swimming": SwimmingWorkout,
+        "walking": WalkingWorkout,
+        "hiking": HikingWorkout,
+        "strength": StrengthWorkout,
+    }
+    cls = classes.get(w.sport, RunningWorkout)
+    sport_type = _garmin_sport_type(w.sport)
+
+    estimated = 0.0
+    segments = []
+    for idx, seg in enumerate(w.segments):
+        steps = [_garmin_step(st, order) for order, st in enumerate(seg.steps, start=1)]
+        if seg.repeat and seg.repeat > 1:
+            steps = [create_repeat_group(seg.repeat, steps, 1)]
+        segments.append(
+            WorkoutSegment(segmentOrder=idx + 1, sportType=sport_type, workoutSteps=steps)
+        )
+        seg_seconds = sum(float(st.duration_seconds or 0) for st in seg.steps)
+        estimated += seg_seconds * max(seg.repeat, 1)
+
+    workout = cls(
+        workoutName=w.name,
+        sportType=sport_type,
+        estimatedDurationInSecs=int(estimated),
+        workoutSegments=segments,
+        description=w.description,
+    )
+    return workout.to_dict()
+
+
+# -- canonical -> COROS -------------------------------------------------------------
+
+
+def canonical_to_coros(w: WorkoutInput) -> dict[str, Any]:
+    if w.sport not in COROS_SPORT_CODES:
+        raise ValueError(
+            f"Sport '{w.sport}' cannot be created as a workout here. "
+            "Supported: running, cycling, trail_running."
+        )
+    sections = []
+    for idx, seg in enumerate(w.segments):
+        steps = []
+        for st in seg.steps:
+            item: dict[str, Any] = {"type": st.kind}
+            if st.kind == "duration":
+                item["duration"] = int(st.duration_seconds or 0)
+            elif st.kind == "distance":
+                item["distance"] = int(st.distance_meters or 0)
+            if st.intensity:
+                item["intensity"] = st.intensity
+            steps.append(item)
+        sections.append(
+            {
+                "name": seg.name or f"Section {idx + 1}",
+                "repeat": seg.repeat,
+                "steps": steps,
+            }
+        )
+    return {"name": w.name, "sportType": COROS_SPORT_CODES[w.sport], "sections": sections}
+
+
+def translate_create(provider_name: str, w: WorkoutInput) -> dict[str, Any]:
+    if provider_name == "garmin":
+        return canonical_to_garmin(w)
+    return canonical_to_coros(w)
+
+
+# -- native -> canonical --------------------------------------------------------------
+
+
+def _step_intensity(key: Any) -> str | None:
+    text = str(key or "").lower()
+    return text if text in {"warmup", "interval", "recovery", "cooldown", "rest", "active"} else None
+
+
+def garmin_to_canonical(native: dict[str, Any]) -> dict[str, Any]:
+    sport_type = native.get("sportType") or {}
+    sport_key = sport_type.get("sportTypeKey") if isinstance(sport_type, dict) else str(sport_type)
+    segments: list[dict[str, Any]] = []
+
+    def parse_step(step: dict[str, Any]) -> dict[str, Any]:
+        end = step.get("endCondition") or {}
+        end_key = str(end.get("conditionTypeKey") or "").lower() if isinstance(end, dict) else ""
+        value = step.get("endConditionValue")
+        stype = step.get("stepType") or {}
+        intensity = _step_intensity(stype.get("stepTypeKey") if isinstance(stype, dict) else None)
+        out: dict[str, Any] = {"intensity": intensity}
+        if "distance" in end_key:
+            out.update(kind="distance", distance_meters=value)
+        elif "lap" in end_key:
+            out.update(kind="lap")
+        elif value is not None:
+            out.update(kind="duration", duration_seconds=value)
+        else:
+            out.update(kind="open")
+        return out
+
+    raw_segments = sorted(
+        native.get("workoutSegments") or [], key=lambda s: s.get("segmentOrder") or 0
+    )
+    for seg in raw_segments:
+        raw_steps = seg.get("workoutSteps") or []
+        repeat = 1
+        steps: list[dict[str, Any]] = []
+        for step in raw_steps:
+            if isinstance(step, dict) and step.get("type") == "RepeatGroupDTO":
+                repeat = int(step.get("numberOfIterations") or 1)
+                steps.extend(parse_step(s) for s in (step.get("workoutSteps") or []))
+            elif isinstance(step, dict):
+                steps.append(parse_step(step))
+        segments.append({"name": None, "repeat": repeat, "steps": steps})
+
+    return {
+        "name": native.get("workoutName") or native.get("name") or "Untitled workout",
+        "sport": canonical_sport_from_garmin_key(sport_key),
+        "description": native.get("description"),
+        "segments": segments,
+    }
+
+
+_DURATION_KEYS = ("duration", "durationSec", "durationSeconds", "duration_secs", "timeSec", "seconds")
+_DISTANCE_KEYS = ("distance", "distanceM", "distanceMeters", "distance_metres", "distanceMeter")
+
+
+def _first_number(step: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if isinstance(step.get(key), (int, float)):
+            return step[key]
+    return None
+
+
+def _parse_coros_step(step: dict[str, Any]) -> dict[str, Any]:
+    type_text = " ".join(
+        str(step.get(k) or "") for k in ("type", "kind", "stepType", "stepTypeKey")
+    ).lower()
+    intensity = _step_intensity(step.get("intensity"))
+    if "distance" in type_text:
+        return {
+            "kind": "distance",
+            "distance_meters": _first_number(step, _DISTANCE_KEYS) or step.get("endConditionValue"),
+            "intensity": intensity,
+        }
+    if "lap" in type_text or "manual" in type_text:
+        return {"kind": "lap", "intensity": intensity}
+    duration = _first_number(step, _DURATION_KEYS)
+    if duration is None and ("duration" in type_text or "time" in type_text):
+        duration = step.get("endConditionValue")
+    if duration is not None:
+        return {"kind": "duration", "duration_seconds": duration, "intensity": intensity}
+    return {"kind": "open", "intensity": intensity}
+
+
+def coros_to_canonical(course: dict[str, Any]) -> dict[str, Any]:
+    name = course.get("name") or course.get("workoutName") or course.get("courseName") or "Untitled workout"
+    sport = canonical_sport_from_coros_code(course.get("sportType"))
+    raw_sections = None
+    for key in ("sections", "parts", "segments", "workoutSegments", "trainingSections"):
+        if isinstance(course.get(key), list):
+            raw_sections = course[key]
+            break
+    segments: list[dict[str, Any]] = []
+    if raw_sections is None and isinstance(course.get("steps"), list):
+        raw_sections = [{"steps": course["steps"]}]
+    for seg in raw_sections or []:
+        if not isinstance(seg, dict):
+            continue
+        repeat = 1
+        for key in ("repeat", "repeatCount", "count", "iterations", "numberOfIterations"):
+            if isinstance(seg.get(key), (int, float)):
+                repeat = int(seg[key])
+                break
+        steps = [
+            _parse_coros_step(s)
+            for s in (seg.get("steps") or seg.get("workoutSteps") or [])
+            if isinstance(s, dict)
+        ]
+        segments.append(
+            {
+                "name": seg.get("name") or seg.get("sectionName"),
+                "repeat": repeat,
+                "steps": steps,
+            }
+        )
+    return {
+        "name": name,
+        "sport": sport,
+        "description": course.get("description"),
+        "segments": segments,
+    }
+
+
+def native_to_canonical(provider_name: str, native: dict[str, Any]) -> dict[str, Any]:
+    if provider_name == "garmin":
+        return garmin_to_canonical(native)
+    return coros_to_canonical(native)

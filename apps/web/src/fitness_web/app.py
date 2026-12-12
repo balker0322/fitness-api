@@ -1,0 +1,288 @@
+"""FastAPI app: accounts, one-time provider connections, per-user MCP.
+
+Run: uvicorn fitness_web.app:app --port 18001
+"""
+
+from __future__ import annotations
+
+import re
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy.orm import Session
+
+from fitness_api.errors import ProviderAuthError, ProviderHttpError
+from fitness_web import mcp_server
+from fitness_web.config import WebSettings
+from fitness_web.db import ProviderConnection, User, make_engine, make_session_factory
+from fitness_web.providers import (
+    connect_coros,
+    connect_garmin,
+    delete_connection,
+    get_connection,
+    save_connection,
+)
+from fitness_web.security import (
+    generate_mcp_token,
+    hash_mcp_token,
+    hash_password,
+    make_session_token,
+    read_session_token,
+    verify_password,
+)
+
+STATIC_DIR = Path(__file__).parent / "static"
+SESSION_COOKIE = "fitness_web_session"
+PROVIDERS = ("coros", "garmin")
+
+
+# -- MCP token middleware ----------------------------------------------------------
+
+
+class McpAuthMiddleware:
+    """Resolve /mcp/<token> (or Bearer token) to a user for the MCP app."""
+
+    def __init__(self, app, settings: WebSettings, session_factory):
+        self.app = app
+        self.settings = settings
+        self.session_factory = session_factory
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or not scope.get("path", "").startswith("/mcp"):
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        token: str | None = None
+        rest = "/"
+        match = re.match(r"^/mcp/([^/]+)(/.*)?$", path)
+        if match and match.group(1).startswith("fwt_"):
+            token = match.group(1)
+            rest = match.group(2) or "/"
+        elif path in ("/mcp", "/mcp/"):
+            for key, value in scope.get("headers", []):
+                if key.lower() == b"authorization" and value.lower().startswith(b"bearer "):
+                    token = value[7:].decode(errors="ignore").strip()
+                    break
+        user_id = self._resolve(token) if token else None
+        if user_id is None:
+            response = JSONResponse({"detail": "Invalid or missing MCP token."}, status_code=401)
+            await response(scope, receive, send)
+            return
+        scope = dict(scope)
+        scope["path"] = "/mcp" + (rest if rest.startswith("/") else "/" + rest)
+        ctx_token = mcp_server.set_current_user(self.settings, self.session_factory, user_id)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            mcp_server.reset_current_user(ctx_token)
+
+    def _resolve(self, token: str) -> int | None:
+        session = self.session_factory()
+        try:
+            user = (
+                session.query(User)
+                .filter(User.mcp_token_hash == hash_mcp_token(token))
+                .first()
+            )
+            return user.id if user else None
+        finally:
+            session.close()
+
+
+# -- app factory ---------------------------------------------------------------------
+
+
+def create_app(settings: WebSettings | None = None) -> FastAPI:
+    settings = settings or WebSettings.from_env()
+    engine = make_engine(settings.database_url)
+    session_factory = make_session_factory(engine)
+
+    mcp_app_server = mcp_server.build_mcp_server()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async with mcp_app_server.session_manager.run():
+            yield
+
+    app = FastAPI(title="fitness-web", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.session_factory = session_factory
+    app.add_middleware(McpAuthMiddleware, settings=settings, session_factory=session_factory)
+    app.mount("/mcp", mcp_app_server.streamable_http_app())
+
+    def get_db():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    def current_user(request: Request, db: Session = Depends(get_db)) -> User:
+        token = request.cookies.get(SESSION_COOKIE, "")
+        user_id = read_session_token(settings, token) if token else None
+        user = db.get(User, user_id) if user_id is not None else None
+        if user is None:
+            raise HTTPException(status_code=401, detail="Not logged in.")
+        return user
+
+    def connections_of(db: Session, user: User) -> list[ProviderConnection]:
+        return (
+            db.query(ProviderConnection)
+            .filter(ProviderConnection.user_id == user.id)
+            .order_by(ProviderConnection.id)
+            .all()
+        )
+
+    def me_payload(db: Session, user: User) -> dict:
+        return {
+            "id": user.id,
+            "email": user.email,
+            "defaultProvider": user.default_provider,
+            "hasMcpToken": bool(user.mcp_token_hash),
+            "connections": [
+                {
+                    "provider": c.provider,
+                    "status": c.status,
+                    "email": c.external_email,
+                    "lastValidatedAt": c.last_validated_at.isoformat() if c.last_validated_at else None,
+                }
+                for c in connections_of(db, user)
+            ],
+        }
+
+    def set_session_cookie(response: JSONResponse, user_id: int) -> JSONResponse:
+        response.set_cookie(
+            SESSION_COOKIE,
+            make_session_token(settings, user_id),
+            httponly=True,
+            samesite="lax",
+            max_age=settings.session_days * 86400,
+            path="/",
+        )
+        return response
+
+    # -- pages / health ---------------------------------------------------------
+
+    @app.get("/healthz")
+    async def healthz() -> dict:
+        return {"ok": True}
+
+    @app.get("/")
+    async def index():
+        page = STATIC_DIR / "index.html"
+        if page.exists():
+            return FileResponse(page)
+        return JSONResponse({"detail": "fitness-web up. UI not bundled."})
+
+    # -- auth ---------------------------------------------------------------------
+
+    @app.post("/api/auth/register")
+    async def register(payload: dict, db: Session = Depends(get_db)):
+        email = (payload.get("email") or "").strip().lower()
+        password = payload.get("password") or ""
+        if "@" not in email or len(password) < 6:
+            raise HTTPException(status_code=422, detail="Email and a 6+ character password are required.")
+        if db.query(User).filter(User.email == email).first():
+            raise HTTPException(status_code=409, detail="An account with this email already exists.")
+        user = User(email=email, password_hash=hash_password(password))
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        return set_session_cookie(JSONResponse(me_payload(db, user)), user.id)
+
+    @app.post("/api/auth/login")
+    async def login(payload: dict, db: Session = Depends(get_db)):
+        email = (payload.get("email") or "").strip().lower()
+        password = payload.get("password") or ""
+        user = db.query(User).filter(User.email == email).first()
+        if user is None or not verify_password(user.password_hash, password):
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        return set_session_cookie(JSONResponse(me_payload(db, user)), user.id)
+
+    @app.post("/api/auth/logout")
+    async def logout():
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return response
+
+    @app.get("/api/me")
+    async def me(user: User = Depends(current_user), db: Session = Depends(get_db)):
+        return me_payload(db, user)
+
+    @app.patch("/api/me/default-provider")
+    async def set_default_provider(payload: dict, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        provider = payload.get("provider")
+        if provider not in PROVIDERS:
+            raise HTTPException(status_code=422, detail="provider must be coros or garmin.")
+        if get_connection(db, user.id, provider) is None:
+            raise HTTPException(status_code=400, detail="Connect that provider first.")
+        user.default_provider = provider
+        db.commit()
+        return me_payload(db, user)
+
+    # -- MCP token ------------------------------------------------------------------
+
+    @app.post("/api/me/mcp-token/regenerate")
+    async def regenerate_mcp_token(request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        token = generate_mcp_token()
+        user.mcp_token_hash = hash_mcp_token(token)
+        user.mcp_token_created_at = datetime.now(timezone.utc)
+        db.commit()
+        base = str(request.base_url).rstrip("/")
+        return {"token": token, "url": f"{base}/mcp/{token}"}
+
+    @app.delete("/api/me/mcp-token")
+    async def revoke_mcp_token(user: User = Depends(current_user), db: Session = Depends(get_db)):
+        user.mcp_token_hash = None
+        user.mcp_token_created_at = None
+        db.commit()
+        return {"ok": True}
+
+    # -- provider connections ---------------------------------------------------------
+
+    async def _connect(provider_name: str, payload: dict, user: User, db: Session):
+        try:
+            if provider_name == "coros":
+                creds, email, external_id = await connect_coros(settings, payload)
+            else:
+                creds, email, external_id = await connect_garmin(settings, payload)
+        except ProviderAuthError as exc:
+            raise HTTPException(status_code=401, detail=f"Provider rejected the credentials: {exc}") from exc
+        except ProviderHttpError as exc:
+            raise HTTPException(status_code=502, detail=f"Provider error: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - surface a clean 502 to the UI
+            raise HTTPException(status_code=502, detail=f"Connection failed: {exc}") from exc
+        conn = save_connection(db, settings, user, provider_name, creds, external_email=email, external_id=external_id)
+        return me_payload(db, user) | {"connected": conn.provider}
+
+    @app.post("/api/connections/coros")
+    async def connect_coros_ep(payload: dict, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        return await _connect("coros", payload, user, db)
+
+    @app.post("/api/connections/garmin")
+    async def connect_garmin_ep(payload: dict, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        return await _connect("garmin", payload, user, db)
+
+    @app.get("/api/connections")
+    async def list_connections(user: User = Depends(current_user), db: Session = Depends(get_db)):
+        return {"connections": me_payload(db, user)["connections"]}
+
+    @app.delete("/api/connections/{provider}")
+    async def disconnect(provider: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        if provider not in PROVIDERS:
+            raise HTTPException(status_code=404, detail="Unknown provider.")
+        if not delete_connection(db, user.id, provider):
+            raise HTTPException(status_code=404, detail="Not connected.")
+        if user.default_provider == provider:
+            remaining = connections_of(db, user)
+            user.default_provider = remaining[0].provider if remaining else None
+            db.commit()
+        return me_payload(db, user)
+
+    return app
+
+
+app = create_app()

@@ -25,5 +25,31 @@ services:
       retries: 3
       start_period: 10s
 
+  # Multi-user web app: accounts, connect-once COROS/Garmin credentials
+  # (encrypted at rest in the web-data volume), per-user MCP endpoint at
+  # /mcp/<token>. Set FITNESS_WEB_SECRET_KEY in .env for production.
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    container_name: fitness-web
+    restart: unless-stopped
+    environment:
+      - FITNESS_WEB_DATABASE_URL=${FITNESS_WEB_DATABASE_URL:-sqlite:////data/fitness-web.db}
+      - FITNESS_WEB_DATA_DIR=${FITNESS_WEB_DATA_DIR:-/data}
+      - FITNESS_WEB_SECRET_KEY=${FITNESS_WEB_SECRET_KEY:-change-me-local-dev}
+      - FITNESS_WEB_PROVIDER_MOCK=${FITNESS_WEB_PROVIDER_MOCK:-auto}
+    ports:
+      - "${WEB_PORT:-18001}:8000"
+    volumes:
+      - web-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
 volumes:
   garmin-tokens:
+  web-data:

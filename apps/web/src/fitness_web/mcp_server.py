@@ -1,0 +1,156 @@
+"""Per-user MCP server: generic tools, provider fully hidden.
+
+A fresh FastMCP instance is built per FastAPI app (its streamable-HTTP
+session manager can only run once per process). The HTTP middleware
+resolves the personal MCP token (path segment or Bearer header) to a
+user id and stores it in a context var; each tool builds a facade for
+that user on demand.
+"""
+
+from __future__ import annotations
+
+from contextvars import ContextVar
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+
+from fitness_web.canonical import WorkoutInput
+from fitness_web.db import User
+from fitness_web.facade import FacadeError, FitnessFacade
+
+# (settings, session_factory, user_id) set by the ASGI middleware.
+_current: ContextVar[tuple[Any, Any, int] | None] = ContextVar(
+    "fitness_web_mcp_user", default=None
+)
+
+
+def set_current_user(settings, session_factory, user_id: int):
+    return _current.set((settings, session_factory, user_id))
+
+
+def reset_current_user(token) -> None:
+    _current.reset(token)
+
+
+async def _run(fn):
+    ctx = _current.get()
+    if ctx is None:
+        raise RuntimeError("Unauthorized MCP request.")
+    settings, session_factory, user_id = ctx
+    session = session_factory()
+    try:
+        user = session.get(User, user_id)
+        if user is None:
+            raise RuntimeError("Unauthorized MCP request.")
+        facade = FitnessFacade(session, settings, user)
+        try:
+            return await fn(facade)
+        except FacadeError as exc:
+            raise RuntimeError(str(exc)) from exc
+    finally:
+        session.close()
+
+
+def _workout(name: str, sport: str, segments: list[dict[str, Any]]) -> WorkoutInput:
+    try:
+        return WorkoutInput(name=name, sport=sport, segments=segments)  # type: ignore[arg-type]
+    except Exception as exc:
+        raise RuntimeError(f"Invalid workout: {exc}") from exc
+
+
+def build_mcp_server() -> FastMCP:
+    mcp = FastMCP(
+        "fitness-api",
+        stateless_http=True,
+        json_response=True,
+        streamable_http_path="/",
+        # Token auth at the edge is the access control; the SDK's default
+        # Host allowlist assumes a localhost-only bind.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+
+    @mcp.tool()
+    async def get_profile() -> dict[str, Any]:
+        """Get the connected account's profile."""
+        return await _run(lambda f: f.get_profile())
+
+    @mcp.tool()
+    async def list_activities(
+        page: int = 1,
+        size: int = 20,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        sport: str | None = None,
+    ) -> dict[str, Any]:
+        """List recent activities from the connected fitness account.
+
+        Dates are yyyy-mm-dd. Sport is a canonical name such as running,
+        cycling, or swimming. Returns summaries with opaque ids; pass an
+        id to get_activity for details.
+        """
+        return await _run(
+            lambda f: f.list_activities(
+                page=page, size=size, start_date=start_date, end_date=end_date, sport=sport
+            )
+        )
+
+    @mcp.tool()
+    async def get_activity(activity_id: str) -> dict[str, Any]:
+        """Get full details for one activity by the id from list_activities."""
+        return await _run(lambda f: f.get_activity(activity_id))
+
+    @mcp.tool()
+    async def list_workouts() -> dict[str, Any]:
+        """List saved workouts in the connected account's workout library."""
+        return await _run(lambda f: f.list_workouts())
+
+    @mcp.tool()
+    async def get_workout(workout_id: str) -> dict[str, Any]:
+        """Get one workout in canonical form by the id from list_workouts."""
+        return await _run(lambda f: f.get_workout(workout_id))
+
+    @mcp.tool()
+    async def create_workout(
+        name: str,
+        sport: str,
+        segments: list[dict[str, Any]],
+        date: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a structured workout and optionally schedule it.
+
+        sport: running, cycling, trail_running, swimming, strength,
+        walking, hiking, or other.
+        segments: [{"name": optional, "repeat": int (default 1), "steps": [
+          {"kind": "duration", "duration_seconds": 60, "intensity": "warmup"},
+          {"kind": "distance", "distance_meters": 400, "intensity": "interval"},
+          {"kind": "lap"}]}]
+        intensity: warmup, interval, recovery, cooldown, rest, or active.
+        date: optional yyyy-mm-dd; when given the workout is also placed
+        on the calendar for that date.
+        """
+        workout = _workout(name, sport, segments)
+        return await _run(lambda f: f.create_workout(workout, date=date))
+
+    @mcp.tool()
+    async def update_workout(
+        workout_id: str,
+        name: str,
+        sport: str,
+        segments: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Replace a workout's full content. Same shape as create_workout."""
+        workout = _workout(name, sport, segments)
+        return await _run(lambda f: f.update_workout(workout_id, workout))
+
+    @mcp.tool()
+    async def schedule_workout(workout_id: str, date: str) -> dict[str, Any]:
+        """Place an existing library workout on the calendar (yyyy-mm-dd)."""
+        return await _run(lambda f: f.schedule_workout(workout_id, date))
+
+    @mcp.tool()
+    async def delete_workout(workout_id: str) -> dict[str, Any]:
+        """Delete a workout from the library."""
+        return await _run(lambda f: f.delete_workout(workout_id))
+
+    return mcp

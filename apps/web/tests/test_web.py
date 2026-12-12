@@ -1,0 +1,405 @@
+"""Web app tests: auth, connections, MCP endpoint, soft-delete semantics."""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+import fitness_web.app as app_module
+import fitness_web.facade as facade_module
+from fitness_web.app import create_app
+from fitness_web.canonical import WorkoutInput, canonical_to_coros, canonical_to_garmin
+from fitness_web.config import WebSettings
+from fitness_web.facade import DELETED_MARKER
+
+
+# -- fakes ------------------------------------------------------------------------
+
+
+class FakeCorosProvider:
+    name = "coros"
+
+    def __init__(self):
+        self.workouts = {
+            "w1": {
+                "name": "Easy Run",
+                "sportType": 1,
+                "sections": [
+                    {"name": "Main", "repeat": 1, "steps": [{"type": "duration", "duration": 600}]}
+                ],
+            }
+        }
+        self.deleted_hard = False
+        self.scheduled = None
+
+    async def startup(self):
+        return None
+
+    async def profile(self):
+        return {"userId": "u1", "email": "a@b.c", "accessToken": "secret"}
+
+    async def list_activities(self, page=1, size=20, **kwargs):
+        return {"dataList": [{"labelId": "act1", "sportType": 1, "startTimeLocal": "2026-12-01 07:00:00"}]}
+
+    async def list_workouts(self, **kwargs):
+        return {
+            "workouts": [
+                {"workoutId": wid, "name": w["name"], "sportType": w["sportType"]}
+                for wid, w in self.workouts.items()
+            ]
+        }
+
+    async def get_workout(self, workout_id):
+        return {"course": self.workouts[workout_id]}
+
+    async def create_workout(self, course, date=None):
+        new_id = f"w{len(self.workouts) + 1}"
+        self.workouts[new_id] = course
+        return {"workoutId": new_id}
+
+    async def update_workout(self, workout_id, course):
+        self.workouts[workout_id] = course
+        return {"workoutId": workout_id}
+
+    async def schedule_workout(self, workout_id, date):
+        self.scheduled = (workout_id, date)
+        return {}
+
+    async def delete_workout(self, workout_id):  # upstream unsupported; facade must not call
+        self.deleted_hard = True
+        raise AssertionError("hard delete must not be called for COROS")
+
+
+class FakeGarminProvider:
+    name = "garmin"
+    tokenstore_json = "blob"
+
+    def __init__(self):
+        self.created = None
+        self.updated = None
+        self.scheduled = None
+        self.deleted = False
+
+    async def startup(self):
+        return None
+
+    async def profile(self):
+        return {"email": "g@b.c"}
+
+    async def list_workouts(self, **kwargs):
+        return [{"workoutId": 11, "workoutName": "Tempo", "sportType": {"sportTypeKey": "running"}}]
+
+    async def get_workout(self, workout_id):
+        return {
+            "workoutName": "Tempo",
+            "sportType": {"sportTypeId": 1, "sportTypeKey": "running"},
+            "workoutSegments": [
+                {
+                    "segmentOrder": 1,
+                    "sportType": {"sportTypeId": 1, "sportTypeKey": "running"},
+                    "workoutSteps": [
+                        {
+                            "type": "ExecutableStepDTO",
+                            "stepType": {"stepTypeKey": "warmup"},
+                            "endCondition": {"conditionTypeKey": "time"},
+                            "endConditionValue": 300,
+                        }
+                    ],
+                }
+            ],
+        }
+
+    async def create_workout(self, course, date=None):
+        self.created = (course, date)
+        return {"workoutId": 42}
+
+    async def update_workout(self, workout_id, course):
+        self.updated = (workout_id, course)
+        return {"workoutId": workout_id}
+
+    async def schedule_workout(self, workout_id, date):
+        self.scheduled = (workout_id, date)
+        return {}
+
+    async def delete_workout(self, workout_id):
+        self.deleted = True
+
+
+FAKES = {"coros": FakeCorosProvider(), "garmin": FakeGarminProvider()}
+
+
+def fake_build_provider(web, provider_name, creds):
+    return FAKES[provider_name]
+
+
+async def _fake_connect_coros(web, payload):
+    return {"access_token": "tok", "email": "a@b.c", "region": "en"}, "a@b.c", "u1"
+
+
+async def _fake_connect_garmin(web, payload):
+    return {"tokenstore_json": "blob", "email": "g@b.c"}, "g@b.c", None
+
+
+# -- fixtures/helpers ---------------------------------------------------------------
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    FAKES["coros"] = FakeCorosProvider()
+    FAKES["garmin"] = FakeGarminProvider()
+    monkeypatch.setattr(app_module, "connect_coros", _fake_connect_coros)
+    monkeypatch.setattr(app_module, "connect_garmin", _fake_connect_garmin)
+    monkeypatch.setattr(facade_module, "build_provider", fake_build_provider)
+    settings = WebSettings(
+        database_url=f"sqlite:///{tmp_path}/test.db",
+        secret_key="test-secret",
+        data_dir=str(tmp_path),
+    )
+    app = create_app(settings)
+    with TestClient(app) as c:
+        yield c
+
+
+def register(client: TestClient, email="a@example.com", password="hunter2x"):
+    res = client.post("/api/auth/register", json={"email": email, "password": password})
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def connect(client: TestClient, provider: str):
+    res = client.post(f"/api/connections/{provider}", json={})
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def mcp_token(client: TestClient) -> str:
+    res = client.post("/api/me/mcp-token/regenerate")
+    assert res.status_code == 200, res.text
+    return res.json()["token"]
+
+
+def mcp_call(client: TestClient, token: str, method: str, params=None, rpc_id=1):
+    res = client.post(
+        f"/mcp/{token}",
+        json={"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params or {}},
+        headers={"Accept": "application/json, text/event-stream"},
+    )
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def mcp_tool(client: TestClient, token: str, name: str, arguments=None, rpc_id=2):
+    body = mcp_call(
+        client, token, "tools/call", {"name": name, "arguments": arguments or {}}, rpc_id
+    )
+    result = body.get("result") or {}
+    if result.get("isError"):
+        raise AssertionError(f"tool {name} failed: {body}")
+    # FastMCP may return structured content or text content.
+    if isinstance(result.get("structuredContent"), dict):
+        return result["structuredContent"]
+    for item in result.get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "text":
+            import json
+
+            return json.loads(item["text"])
+    return result
+
+
+def mcp_initialize(client: TestClient, token: str):
+    return mcp_call(
+        client,
+        token,
+        "initialize",
+        {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    )
+
+
+# -- tests -------------------------------------------------------------------------
+
+
+def test_auth_flow(client):
+    me = register(client)
+    assert me["email"] == "a@example.com"
+    assert client.get("/api/me").status_code == 200
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/me").status_code == 401
+    bad = client.post("/api/auth/login", json={"email": "a@example.com", "password": "wrong-pass"})
+    assert bad.status_code == 401
+    ok = client.post("/api/auth/login", json={"email": "a@example.com", "password": "hunter2x"})
+    assert ok.status_code == 200
+
+
+def test_duplicate_register_conflict(client):
+    register(client)
+    res = client.post("/api/auth/register", json={"email": "a@example.com", "password": "hunter2x"})
+    assert res.status_code == 409
+
+
+def test_connections_require_auth(client):
+    assert client.post("/api/connections/coros", json={}).status_code == 401
+    assert client.post("/api/me/mcp-token/regenerate").status_code == 401
+
+
+def test_connect_once_and_status(client):
+    register(client)
+    me = connect(client, "coros")
+    assert me["defaultProvider"] == "coros"
+    assert me["connections"][0]["provider"] == "coros"
+    # Reconnecting replaces the single stored connection (upsert).
+    connect(client, "coros")
+    me = client.get("/api/me").json()
+    assert len(me["connections"]) == 1
+    # Disconnect removes it.
+    res = client.delete("/api/connections/coros")
+    assert res.status_code == 200
+    assert res.json()["connections"] == []
+
+
+def test_mcp_initialize_and_tools_list(client):
+    register(client)
+    connect(client, "coros")
+    token = mcp_token(client)
+    init = mcp_initialize(client, token)
+    assert init["result"]["serverInfo"]["name"] == "fitness-api"
+    tools = mcp_call(client, token, "tools/list")["result"]["tools"]
+    names = {t["name"] for t in tools}
+    assert {"list_workouts", "create_workout", "delete_workout", "get_profile"} <= names
+
+
+def test_mcp_bad_token_rejected(client):
+    res = client.post(
+        "/mcp/fwt_bogus",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        headers={"Accept": "application/json"},
+    )
+    assert res.status_code == 401
+
+
+def test_coros_soft_delete_via_mcp(client):
+    register(client)
+    connect(client, "coros")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+    fake = FAKES["coros"]
+
+    listed = mcp_tool(client, token, "list_workouts")
+    assert listed["count"] == 1
+    workout_id = listed["workouts"][0]["id"]
+    assert listed["workouts"][0]["name"] == "Easy Run"
+    assert listed["workouts"][0]["sport"] == "running"
+
+    result = mcp_tool(client, token, "delete_workout", {"workout_id": workout_id})
+    assert result["deleted"] is True
+    assert fake.deleted_hard is False
+    # Backend renamed the workout with the marker prefix.
+    assert fake.workouts["w1"]["name"].startswith(DELETED_MARKER)
+
+    listed_after = mcp_tool(client, token, "list_workouts")
+    assert listed_after["count"] == 0
+
+    body = mcp_call(
+        client, token, "tools/call",
+        {"name": "get_workout", "arguments": {"workout_id": workout_id}}, rpc_id=9,
+    )
+    assert "not found" in str(body).lower()
+
+
+def test_garmin_create_schedule_hard_delete_via_mcp(client):
+    register(client)
+    connect(client, "garmin")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+    fake = FAKES["garmin"]
+
+    created = mcp_tool(
+        client, token, "create_workout",
+        {
+            "name": "Threshold",
+            "sport": "running",
+            "segments": [
+                {"steps": [{"kind": "duration", "duration_seconds": 600, "intensity": "warmup"}]},
+                {
+                    "repeat": 5,
+                    "steps": [
+                        {"kind": "duration", "duration_seconds": 180, "intensity": "interval"},
+                        {"kind": "duration", "duration_seconds": 90, "intensity": "recovery"},
+                    ],
+                },
+            ],
+            "date": "2026-12-20",
+        },
+    )
+    assert created["id"]
+    course, date = fake.created
+    assert course["workoutName"] == "Threshold"
+    assert date == "2026-12-20"
+
+    sched = mcp_tool(client, token, "schedule_workout", {"workout_id": created["id"], "date": "2026-12-21"})
+    assert sched["scheduledDate"] == "2026-12-21"
+    assert fake.scheduled[1] == "2026-12-21"
+
+    deleted = mcp_tool(client, token, "delete_workout", {"workout_id": created["id"]})
+    assert deleted["deleted"] is True
+    assert fake.deleted is True
+
+
+def test_cross_user_mcp_isolation(client):
+    register(client, "a@example.com")
+    connect(client, "coros")
+    token_a = mcp_token(client)
+    mcp_initialize(client, token_a)
+    listed = mcp_tool(client, token_a, "list_workouts")
+    foreign_id = listed["workouts"][0]["id"]
+
+    register(client, "b@example.com")
+    connect(client, "coros")
+    token_b = mcp_token(client)
+    mcp_initialize(client, token_b)
+    body = mcp_call(
+        client, token_b, "tools/call",
+        {"name": "get_workout", "arguments": {"workout_id": foreign_id}}, rpc_id=7,
+    )
+    assert "invalid id" in str(body).lower()
+
+
+def test_mcp_token_revoke(client):
+    register(client)
+    connect(client, "coros")
+    token = mcp_token(client)
+    assert client.request("DELETE", "/api/me/mcp-token").status_code == 200
+    res = client.post(
+        f"/mcp/{token}",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        headers={"Accept": "application/json"},
+    )
+    assert res.status_code == 401
+
+
+def test_canonical_translators():
+    w = WorkoutInput(
+        name="Mix",
+        sport="running",
+        segments=[
+            {"steps": [{"kind": "duration", "duration_seconds": 300, "intensity": "warmup"}]},
+            {
+                "repeat": 4,
+                "steps": [
+                    {"kind": "distance", "distance_meters": 400, "intensity": "interval"},
+                    {"kind": "duration", "duration_seconds": 60, "intensity": "recovery"},
+                ],
+            },
+        ],
+    )
+    garmin = canonical_to_garmin(w)
+    assert garmin["workoutName"] == "Mix"
+    assert garmin["workoutSegments"][1]["workoutSteps"][0]["type"] == "RepeatGroupDTO"
+
+    coros = canonical_to_coros(w)
+    assert coros["name"] == "Mix"
+    assert coros["sportType"] == 1
+    assert coros["sections"][1]["repeat"] == 4

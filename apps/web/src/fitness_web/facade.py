@@ -1,0 +1,411 @@
+"""Provider-agnostic facade used by the MCP server.
+
+An agent only ever sees canonical shapes and opaque signed ids. The
+facade resolves an id (or the user's default connection) to a provider,
+translates canonical <-> native, and hides provider quirks — notably
+COROS deletion, which upstream does not support: the workout is renamed
+with a reserved marker and tombstoned locally, so unified views behave
+exactly like Garmin's real delete.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from typing import Any, Callable
+
+from fitness_api.errors import ProviderAuthError
+
+from fitness_web.canonical import (
+    WorkoutInput,
+    canonical_sport_from_coros_code,
+    canonical_sport_from_garmin_key,
+    coros_to_canonical,
+    garmin_to_canonical,
+    translate_create,
+)
+from fitness_web.config import WebSettings
+from fitness_web.db import ProviderConnection, User, WorkoutTombstone
+from fitness_web.providers import (
+    build_provider,
+    decrypt_creds,
+    get_connection,
+    persist_garmin_tokens,
+    relogin_coros,
+)
+from fitness_web.security import sign_payload, verify_payload
+
+DELETED_MARKER = "__FITNESS_API_DELETED__::"
+
+
+class FacadeError(Exception):
+    pass
+
+
+class FacadeNotFound(FacadeError):
+    pass
+
+
+# -- generic native-payload extraction (envelopes differ per provider) ----------
+
+
+def _walk(obj: Any, seen: set[int] | None = None):
+    if seen is None:
+        seen = set()
+    if id(obj) in seen:
+        return
+    seen.add(id(obj))
+    yield obj
+    if isinstance(obj, dict):
+        for value in obj.values():
+            yield from _walk(value, seen)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from _walk(value, seen)
+    elif isinstance(obj, str) and obj.strip().startswith(("{", "[")):
+        try:
+            yield from _walk(json.loads(obj), seen)
+        except Exception:
+            pass
+
+
+def _find_items(obj: Any, keys: tuple[str, ...]) -> list[Any]:
+    if isinstance(obj, list):
+        return obj
+    for node in _walk(obj):
+        if isinstance(node, dict):
+            for key in keys:
+                if isinstance(node.get(key), list):
+                    return node[key]
+    return []
+
+
+def _find_course(obj: Any) -> dict[str, Any] | None:
+    for node in _walk(obj):
+        if isinstance(node, dict) and isinstance(node.get("sections"), list):
+            return node
+    for node in _walk(obj):
+        if isinstance(node, dict):
+            for key in ("course", "workout", "data", "result"):
+                inner = node.get(key)
+                if isinstance(inner, dict) and (
+                    "sections" in inner or "workoutName" in inner or "name" in inner
+                ):
+                    return inner
+    for node in _walk(obj):
+        if isinstance(node, dict) and "workoutName" in node:
+            return node
+    return None
+
+
+def _find_id(obj: Any, keys: tuple[str, ...] = ("workoutId", "id", "labelId", "activityId")) -> str | None:
+    for node in _walk(obj):
+        if isinstance(node, dict):
+            for key in keys:
+                value = node.get(key)
+                if isinstance(value, (str, int)) and str(value):
+                    return str(value)
+    return None
+
+
+def _find_name_field(course: dict[str, Any]) -> tuple[str, Any] | None:
+    for key in ("name", "workoutName", "courseName", "title"):
+        if isinstance(course.get(key), str):
+            return key, course[key]
+    for key in ("course", "workout", "data"):
+        inner = course.get(key)
+        if isinstance(inner, dict):
+            found = _find_name_field(inner)
+            if found:
+                return found
+    return None
+
+
+def _strip_sensitive(obj: Any) -> Any:
+    bad = {"accesstoken", "access_token", "tokenstore_json", "password", "token"}
+    if isinstance(obj, dict):
+        return {k: _strip_sensitive(v) for k, v in obj.items() if k.lower() not in bad}
+    if isinstance(obj, list):
+        return [_strip_sensitive(v) for v in obj]
+    return obj
+
+
+def _first_str(item: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        value = item.get(key)
+        if isinstance(value, str) and value:
+            return value
+        if isinstance(value, (int, float)):
+            return str(value)
+    return None
+
+
+# -- facade ------------------------------------------------------------------------
+
+
+class FitnessFacade:
+    def __init__(self, session, settings: WebSettings, user: User):
+        self.session = session
+        self.settings = settings
+        self.user = user
+
+    # ids
+
+    def _opaque(self, provider_name: str, native_id: str, sport: str | None = None) -> str:
+        payload: dict[str, Any] = {"u": self.user.id, "p": provider_name, "id": str(native_id)}
+        if sport:
+            payload["s"] = sport
+        return sign_payload(self.settings, payload)
+
+    def _decode(self, opaque: str) -> dict[str, Any]:
+        payload = verify_payload(self.settings, opaque)
+        if payload is None or payload.get("u") != self.user.id:
+            raise FacadeError("Invalid id.")
+        return payload
+
+    # provider resolution / execution
+
+    def _default_provider_name(self) -> str:
+        if self.user.default_provider and get_connection(self.session, self.user.id, self.user.default_provider):
+            return self.user.default_provider
+        conn = (
+            self.session.query(ProviderConnection)
+            .filter(ProviderConnection.user_id == self.user.id)
+            .order_by(ProviderConnection.id)
+            .first()
+        )
+        if conn is None:
+            raise FacadeError("No fitness provider is connected. Connect one in the web app first.")
+        return conn.provider
+
+    async def _build(self, provider_name: str):
+        conn = get_connection(self.session, self.user.id, provider_name)
+        if conn is None:
+            raise FacadeError("No fitness provider is connected. Connect one in the web app first.")
+        creds = decrypt_creds(self.settings, conn)
+        provider = build_provider(self.settings, provider_name, creds)
+        await provider.startup()
+        return provider, conn, creds
+
+    async def _execute(self, provider_name: str, fn: Callable[[Any], Any]):
+        provider, conn, _creds = await self._build(provider_name)
+        try:
+            result = await fn(provider)
+        except ProviderAuthError:
+            if provider_name != "coros":
+                raise
+            provider = await relogin_coros(self.session, self.settings, conn)
+            result = await fn(provider)
+        if provider_name == "garmin":
+            try:
+                persist_garmin_tokens(self.session, self.settings, provider_name, conn, provider)
+            except Exception:
+                pass
+        return result
+
+    # tombstones (COROS soft-delete)
+
+    def _tombstone_ids(self, provider_name: str) -> set[str]:
+        rows = (
+            self.session.query(WorkoutTombstone.workout_id)
+            .filter(
+                WorkoutTombstone.user_id == self.user.id,
+                WorkoutTombstone.provider == provider_name,
+            )
+            .all()
+        )
+        return {r[0] for r in rows}
+
+    def _is_deleted(self, provider_name: str, native_id: str, name: str | None) -> bool:
+        if provider_name != "coros":
+            return False
+        if native_id in self._tombstone_ids("coros"):
+            return True
+        return bool(name and name.startswith(DELETED_MARKER))
+
+    # profile / activities
+
+    async def get_profile(self) -> dict[str, Any]:
+        provider_name = self._default_provider_name()
+        result = await self._execute(provider_name, lambda p: p.profile())
+        return {"profile": _strip_sensitive(result)}
+
+    def _activity_summary(self, provider_name: str, item: Any) -> dict[str, Any] | None:
+        if not isinstance(item, dict):
+            return None
+        native_id = _find_id(item, ("labelId", "activityId", "id", "workoutId"))
+        if native_id is None:
+            return None
+        sport_raw = item.get("sportType")
+        sport_native: str | None = None
+        if isinstance(sport_raw, dict):
+            sport_native = str(sport_raw.get("sportTypeId") or sport_raw.get("id") or "")
+            sport = canonical_sport_from_garmin_key(sport_raw.get("sportTypeKey"))
+        elif isinstance(sport_raw, (int, float)):
+            sport_native = str(int(sport_raw))
+            sport = canonical_sport_from_coros_code(sport_raw)
+        else:
+            sport = canonical_sport_from_garmin_key(sport_raw)
+        return {
+            "id": self._opaque(provider_name, native_id, sport_native or None),
+            "title": _first_str(item, ("name", "title", "sportTypeName")) or sport,
+            "sport": sport,
+            "date": _first_str(
+                item, ("startTimeLocal", "startTime", "localDate", "startDate", "date")
+            ),
+        }
+
+    async def list_activities(
+        self,
+        page: int = 1,
+        size: int = 20,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        sport: str | None = None,
+    ) -> dict[str, Any]:
+        provider_name = self._default_provider_name()
+        result = await self._execute(
+            provider_name, lambda p: p.list_activities(page=page, size=size)
+        )
+        items = _find_items(result, ("dataList", "activities", "list", "items", "result"))
+        summaries = [
+            s for item in items if (s := self._activity_summary(provider_name, item))
+        ]
+        if start_date:
+            summaries = [s for s in summaries if (s.get("date") or "")[:10] >= start_date]
+        if end_date:
+            summaries = [s for s in summaries if (s.get("date") or "")[:10] <= end_date]
+        if sport:
+            summaries = [s for s in summaries if s.get("sport") == sport]
+        return {"activities": summaries, "count": len(summaries)}
+
+    async def get_activity(self, opaque_id: str) -> dict[str, Any]:
+        provider_name, native_id, sport = await self._resolve_pair(opaque_id)
+        result = await self._execute(
+            provider_name, lambda p: p.get_activity_detail(native_id, sport or "")
+        )
+        return {"id": opaque_id, "data": _strip_sensitive(result)}
+
+    async def _resolve_pair(self, opaque: str) -> tuple[str, str, str | None]:
+        payload = self._decode(opaque)
+        return payload["p"], str(payload["id"]), payload.get("s")
+
+    # workouts
+
+    def _workout_summary(self, provider_name: str, item: Any) -> dict[str, Any] | None:
+        if not isinstance(item, dict):
+            return None
+        native_id = _find_id(item, ("workoutId", "id"))
+        if native_id is None:
+            return None
+        name = _first_str(item, ("workoutName", "name", "courseName", "title"))
+        if self._is_deleted(provider_name, native_id, name):
+            return None
+        sport_raw = item.get("sportType")
+        if isinstance(sport_raw, dict):
+            sport = canonical_sport_from_garmin_key(sport_raw.get("sportTypeKey"))
+        elif isinstance(sport_raw, (int, float)):
+            sport = canonical_sport_from_coros_code(sport_raw)
+        else:
+            sport = canonical_sport_from_garmin_key(sport_raw)
+        return {
+            "id": self._opaque(provider_name, native_id),
+            "name": name or "Untitled workout",
+            "sport": sport,
+        }
+
+    async def list_workouts(self) -> dict[str, Any]:
+        provider_name = self._default_provider_name()
+        result = await self._execute(provider_name, lambda p: p.list_workouts())
+        items = _find_items(result, ("dataList", "workouts", "list", "items", "result"))
+        summaries = [
+            s for item in items if (s := self._workout_summary(provider_name, item))
+        ]
+        return {"workouts": summaries, "count": len(summaries)}
+
+    async def get_workout(self, opaque_id: str) -> dict[str, Any]:
+        provider_name, native_id, _sport = await self._resolve_pair(opaque_id)
+        if provider_name == "coros" and native_id in self._tombstone_ids("coros"):
+            raise FacadeNotFound("Workout not found.")
+        result = await self._execute(provider_name, lambda p: p.get_workout(native_id))
+        if provider_name == "garmin":
+            canonical = garmin_to_canonical(result if isinstance(result, dict) else {})
+        else:
+            course = _find_course(result) or {}
+            canonical = coros_to_canonical(course)
+            if str(canonical.get("name") or "").startswith(DELETED_MARKER):
+                raise FacadeNotFound("Workout not found.")
+        return {"id": opaque_id, "workout": canonical}
+
+    async def create_workout(self, workout: WorkoutInput, date: str | None = None) -> dict[str, Any]:
+        provider_name = self._default_provider_name()
+        try:
+            native = translate_create(provider_name, workout)
+        except ValueError as exc:
+            raise FacadeError(str(exc)) from exc
+        native_date = date.replace("-", "") if (date and provider_name == "coros") else date
+        result = await self._execute(
+            provider_name, lambda p: p.create_workout(native, date=native_date)
+        )
+        created_id = _find_id(result)
+        return {
+            "id": self._opaque(provider_name, created_id) if created_id else None,
+            "workout": workout.model_dump(),
+            "scheduledDate": date,
+        }
+
+    async def update_workout(self, opaque_id: str, workout: WorkoutInput) -> dict[str, Any]:
+        provider_name, native_id, _sport = await self._resolve_pair(opaque_id)
+        if provider_name == "coros" and native_id in self._tombstone_ids("coros"):
+            raise FacadeNotFound("Workout not found.")
+        try:
+            native = translate_create(provider_name, workout)
+        except ValueError as exc:
+            raise FacadeError(str(exc)) from exc
+        await self._execute(provider_name, lambda p: p.update_workout(native_id, native))
+        return {"id": opaque_id, "workout": workout.model_dump()}
+
+    async def schedule_workout(self, opaque_id: str, date: str) -> dict[str, Any]:
+        provider_name, native_id, _sport = await self._resolve_pair(opaque_id)
+        if provider_name == "coros" and native_id in self._tombstone_ids("coros"):
+            raise FacadeNotFound("Workout not found.")
+        native_date = date.replace("-", "") if provider_name == "coros" else date
+        await self._execute(
+            provider_name, lambda p: p.schedule_workout(native_id, native_date)
+        )
+        return {"id": opaque_id, "scheduledDate": date}
+
+    async def delete_workout(self, opaque_id: str) -> dict[str, Any]:
+        provider_name, native_id, _sport = await self._resolve_pair(opaque_id)
+        if provider_name == "garmin":
+            await self._execute(provider_name, lambda p: p.delete_workout(native_id))
+            return {"id": opaque_id, "deleted": True}
+        # COROS: no upstream delete — rename with the marker + tombstone.
+        if native_id in self._tombstone_ids("coros"):
+            return {"id": opaque_id, "deleted": True}
+        original_name: str | None = None
+        try:
+            detail = await self._execute("coros", lambda p: p.get_workout(native_id))
+        except Exception:
+            detail = None
+        course = _find_course(detail) if detail is not None else None
+        if course:
+            found = _find_name_field(course)
+            if found:
+                key, original_name = found
+                renamed = copy.deepcopy(course)
+                renamed[key] = DELETED_MARKER + (original_name or "")
+                try:
+                    await self._execute("coros", lambda p: p.update_workout(native_id, renamed))
+                except Exception:
+                    pass  # tombstone below still hides it in unified views
+        self.session.add(
+            WorkoutTombstone(
+                user_id=self.user.id,
+                provider="coros",
+                workout_id=native_id,
+                original_name=original_name,
+            )
+        )
+        self.session.commit()
+        return {"id": opaque_id, "deleted": True}
