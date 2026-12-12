@@ -27,6 +27,7 @@
   .badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #232a35; color: #9aa3b2; }
   .badge.on { background: #14532d; color: #7ee2a0; }
   .badge.warn { background: #713f12; color: #fcd34d; }
+  .sub { font-size: 13px; color: #9aa3b2; }
   code.url { display: block; background: #0f1115; border: 1px solid #2b333f; border-radius: 8px;
     padding: 10px; font-size: 12px; word-break: break-all; margin-top: 8px; }
   .hidden { display: none; }
@@ -74,25 +75,13 @@
       <div class="card">
         <h2>COROS <span id="corosBadge" class="badge">not connected</span></h2>
         <div class="sub" id="corosMcpStatus"></div>
+        <label>Region</label>
+        <select id="corosRegion"><option value="en">Global</option><option value="eu">Europe</option><option value="cn">China</option></select>
         <div class="row">
           <button type="button" id="corosOAuthBtn">Sign in with COROS in browser</button>
-          <span class="sub">Authorizes workout tools via COROS; no password stored for this.</span>
+          <button type="button" class="danger" id="corosDisconnect">Disconnect</button>
         </div>
-        <form id="corosForm">
-          <label>Email</label><input id="corosEmail" type="email" autocomplete="username">
-          <label>Password</label><input id="corosPassword" type="password" autocomplete="current-password">
-          <label>Region</label>
-          <select id="corosRegion"><option value="en">Global</option><option value="eu">Europe</option><option value="cn">China</option></select>
-          <details>
-            <summary style="margin-top:10px;font-size:13px;color:#9aa3b2">Or paste an access token</summary>
-            <label>Access token</label><input id="corosToken" type="password" autocomplete="off">
-            <label>COROS MCP token (fallback only — prefer “Sign in with COROS in browser” above)</label><input id="corosMcpToken" type="password" autocomplete="off">
-          </details>
-          <div class="row">
-            <button type="submit" id="corosSubmit">Connect COROS</button>
-            <button type="button" class="danger" id="corosDisconnect">Disconnect</button>
-          </div>
-        </form>
+        <p class="sub">Sign in at COROS and allow access to authorize workout tools. No COROS password is stored.</p>
       </div>
 
       <div class="card">
@@ -157,7 +146,7 @@ function renderMe(me) {
   if (coros && coros.mcpAuthorized) {
     corosStatus.textContent = "Browser sign-in connected (workout tools authorized).";
   } else if (coros) {
-    corosStatus.textContent = "Training Hub connected — browser sign-in still needed for workout tools.";
+    corosStatus.textContent = "Browser sign-in needed for workout tools.";
   } else {
     corosStatus.textContent = "";
   }
@@ -215,20 +204,6 @@ $("corosOAuthBtn").onclick = async () => {
     setMsg($("connMsg"),
       opened ? "Complete the COROS sign-in in the new tab, then refresh this page."
              : "Popup blocked — open this link manually: " + (r.authorizationUrl || r.url), true);
-  } catch (err) { setMsg($("connMsg"), err.message, false); }
-  btn.disabled = false;
-};
-$("corosForm").onsubmit = async e => {
-  e.preventDefault();
-  const btn = $("corosSubmit"); btn.disabled = true;
-  const payload = {
-    email: $("corosEmail").value.trim(), password: $("corosPassword").value,
-    region: $("corosRegion").value, access_token: $("corosToken").value.trim(),
-    mcp_token: $("corosMcpToken").value.trim(),
-  };
-  try {
-    const me = await api("/api/connections/coros", { method: "POST", body: JSON.stringify(payload) });
-    renderMe(me); setMsg($("connMsg"), "COROS connected.", true);
   } catch (err) { setMsg($("connMsg"), err.message, false); }
   btn.disabled = false;
 };

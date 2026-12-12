@@ -207,8 +207,23 @@ class FitnessFacade:
         await provider.startup()
         return provider, conn, creds
 
-    async def _execute(self, provider_name: str, fn: Callable[[Any], Any]):
+    async def _execute(
+        self, provider_name: str, fn: Callable[[Any], Any], *, needs_rest: bool = False
+    ):
         provider, conn, creds = await self._build(provider_name)
+        if (
+            needs_rest
+            and provider_name == "coros"
+            and not (creds.get("access_token") or creds.get("password"))
+        ):
+            # Browser OAuth only authorizes COROS's MCP workout tools;
+            # activities/profile come from Training Hub REST, which this
+            # connection has no credentials for.
+            raise FacadeError(
+                "This COROS connection authorizes workout tools only. "
+                "Activity and profile data needs Training Hub access, "
+                "which this connection doesn't have."
+            )
         try:
             result = await fn(provider)
         except ProviderAuthError as exc:
@@ -319,7 +334,7 @@ class FitnessFacade:
 
     async def get_profile(self) -> dict[str, Any]:
         provider_name = self._default_provider_name()
-        result = await self._execute(provider_name, lambda p: p.profile())
+        result = await self._execute(provider_name, lambda p: p.profile(), needs_rest=True)
         return {"profile": _strip_sensitive(result)}
 
     def _activity_summary(self, provider_name: str, item: Any) -> dict[str, Any] | None:
@@ -357,7 +372,7 @@ class FitnessFacade:
     ) -> dict[str, Any]:
         provider_name = self._default_provider_name()
         result = await self._execute(
-            provider_name, lambda p: p.list_activities(page=page, size=size)
+            provider_name, lambda p: p.list_activities(page=page, size=size), needs_rest=True
         )
         items = _find_items(result, ("dataList", "activities", "list", "items", "result"))
         summaries = [
@@ -374,7 +389,9 @@ class FitnessFacade:
     async def get_activity(self, opaque_id: str) -> dict[str, Any]:
         provider_name, native_id, sport = await self._resolve_pair(opaque_id)
         result = await self._execute(
-            provider_name, lambda p: p.get_activity_detail(native_id, sport or "")
+            provider_name,
+            lambda p: p.get_activity_detail(native_id, sport or ""),
+            needs_rest=True,
         )
         return {"id": opaque_id, "data": _strip_sensitive(result)}
 

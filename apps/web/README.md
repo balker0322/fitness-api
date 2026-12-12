@@ -15,15 +15,17 @@ FITNESS_WEB_SECRET_KEY=dev-secret uv run uvicorn fitness_web.app:app --port 1800
 Open http://127.0.0.1:18001 — register, connect a provider once, then copy
 your personal MCP URL from the dashboard.
 
-COROS workout tools use COROS's official MCP server, which requires its
-own OAuth authorization: click **Sign in with COROS in browser**, log in
-and allow access at COROS, and fitness-web stores the resulting
-access/refresh tokens (encrypted; refreshed automatically). The email/
-password form additionally connects Training Hub REST (activities).
-If an agent hits a missing-authorization error it can call the
-`connect_account` MCP tool to get a fresh sign-in link. When the app is
-reachable under a public origin, set `FITNESS_WEB_PUBLIC_BASE_URL` so
-the OAuth redirect URI matches it.
+COROS connects via browser OAuth only: click **Sign in with COROS in
+browser**, log in and allow access at COROS, and fitness-web stores the
+resulting access/refresh tokens (encrypted; refreshed automatically).
+No COROS password is stored. This authorizes COROS's official MCP
+workout tools; activity/profile data (Training Hub REST) is not
+available on a browser-only COROS connection, and the MCP tools say so
+instead of failing with an auth error. If an agent hits a
+missing-authorization error it can call the `connect_account` MCP tool
+to get a fresh sign-in link. When the app is reachable under a public
+origin, set `FITNESS_WEB_PUBLIC_BASE_URL` so the OAuth redirect URI
+matches it.
 
 ## Environment
 
