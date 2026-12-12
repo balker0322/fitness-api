@@ -1,0 +1,10 @@
+.venv
+__pycache__
+.pytest_cache
+.env
+.git
+tests
+*.md
+Dockerfile
+docker-compose.yml
+.DS_Store

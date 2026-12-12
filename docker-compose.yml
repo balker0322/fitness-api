@@ -1,0 +1,29 @@
+services:
+  coros-api:
+    build: .
+    container_name: coros-watch-api
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # COROS (unofficial Training Hub REST + official MCP proxy)
+      - COROS_REGION=${COROS_REGION:-en}
+      - COROS_MOCK=${COROS_MOCK:-auto}
+      # Garmin Connect (via garminconnect/garth). Tokens persist in the
+      # garmin-tokens volume so restarts resume without a fresh login.
+      - GARMIN_MOCK=${GARMIN_MOCK:-auto}
+      - GARMIN_TOKEN_DIR=${GARMIN_TOKEN_DIR:-/app/.garmin}
+    ports:
+      - "${PORT:-8000}:8000"
+    volumes:
+      - garmin-tokens:/app/.garmin
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  garmin-tokens:

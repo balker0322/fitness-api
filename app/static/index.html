@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fitness API Wrapper — Test UI</title>
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #12181f; --panel2: #171f28; --border: #26313d;
+    --text: #e6edf3; --muted: #8b98a5; --accent: #f97316; --accent2: #fb923c;
+    --green: #34d399; --red: #f87171; --amber: #fbbf24;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--accent2); }
+  header.top { display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+    justify-content: space-between; padding: 18px 24px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #10161d, var(--bg)); }
+  header.top h1 { margin: 0; font-size: 20px; }
+  header.top .sub { color: var(--muted); font-size: 13px; margin-top: 2px; max-width: 760px; }
+  .pill { display: inline-flex; gap: 8px; align-items: center; padding: 6px 12px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel); font-size: 13px; }
+  .pill .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--amber); flex: none; }
+  .pill.live .dot { background: var(--green); }
+  .ptabs { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .ptab { display: inline-flex; gap: 8px; align-items: center; background: var(--panel);
+    color: var(--text); border: 1px solid var(--border); border-radius: 999px; padding: 7px 16px;
+    font-size: 14px; font-weight: 600; cursor: pointer; }
+  .ptab .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--amber); }
+  .ptab.live .dot { background: var(--green); }
+  .ptab.active { border-color: var(--accent); color: var(--accent2); }
+  .ptab .mode { font-size: 11px; font-weight: 700; letter-spacing: .04em; color: var(--muted); }
+  main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 48px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .card h2 { margin: 0 0 2px; font-size: 16px; }
+  .card .desc { color: var(--muted); font-size: 12.5px; margin-bottom: 12px; }
+  .pathline { font-family: var(--mono); font-size: 12px; margin-bottom: 12px; word-break: break-all; }
+  .method { display: inline-block; padding: 1px 7px; border-radius: 5px; font-weight: 700; font-size: 11px; margin-right: 6px; }
+  .m-get { background: #14532d; color: #86efac; } .m-post { background: #713f12; color: #fde68a; }
+  .m-delete { background: #7f1d1d; color: #fca5a5; }
+  .upstream { color: var(--muted); font-size: 11px; font-family: var(--mono); }
+  label.field { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 3px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  input, select, textarea { width: 100%; background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13.5px; }
+  input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); border-color: transparent; }
+  textarea { font-family: var(--mono); font-size: 12.5px; resize: vertical; }
+  .btnrow { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  button { background: var(--accent); color: #111; border: 0; border-radius: 8px; padding: 8px 14px;
+    font-size: 13.5px; font-weight: 600; cursor: pointer; }
+  button:hover { background: var(--accent2); }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border); font-weight: 500; }
+  button.ghost:hover { border-color: var(--accent); color: var(--accent2); }
+  button.danger { background: #b91c1c; color: #fff; }
+  button.danger:hover { background: #dc2626; }
+  button:disabled { opacity: .5; cursor: wait; }
+  .meta { font-size: 12px; margin-top: 12px; min-height: 16px; font-family: var(--mono); }
+  .meta .ok { color: var(--green); } .meta .err { color: var(--red); } .meta .dim { color: var(--muted); }
+  pre.out { background: #0a0e13; border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+    font-family: var(--mono); font-size: 12px; line-height: 1.45; max-height: 380px; overflow: auto;
+    white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; }
+  pre.out:empty { display: none; }
+  .chip { display: inline-block; margin: 3px 4px 0 0; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel2); font-size: 12px; font-family: var(--mono);
+    cursor: pointer; color: var(--text); }
+  .chip:hover { border-color: var(--accent); color: var(--accent2); }
+  .note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .full { grid-column: 1 / -1; }
+  details.about { margin-top: 20px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 14px 18px; font-size: 13.5px; color: var(--muted); }
+  details.about summary { color: var(--text); cursor: pointer; font-weight: 600; }
+  details.about code { font-family: var(--mono); color: var(--accent2); }
+  .hint { font-size: 11.5px; color: var(--muted); }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div>
+    <h1>Fitness API Wrapper — Test UI</h1>
+    <div class="sub">Multi-provider gateway: COROS Training Hub REST + official COROS MCP, and Garmin Connect. Pick a provider — each has its own login, mock/live mode, and endpoint cards.</div>
+    <div class="ptabs" id="providerTabs"></div>
+  </div>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <span class="pill" id="statusPill"><span class="dot"></span><span id="statusText">loading status…</span></span>
+    <a href="/docs" target="_blank" rel="noopener">Swagger /docs</a>
+    <a href="/openapi.json" target="_blank" rel="noopener">openapi.json</a>
+  </div>
+</header>
+
+<main>
+  <!-- ============ AUTH (per active provider) ============ -->
+  <section class="card full" data-card="auth" style="margin-bottom:16px">
+    <h2 id="authTitle">Authentication</h2>
+    <div class="desc" id="authDesc"></div>
+    <div class="row" id="loginRow" style="grid-template-columns:180px 1fr 1fr">
+      <div id="regionWrap"><label class="field" for="region">Account region</label>
+        <select id="region"><option value="en">en — Americas</option><option value="eu">eu — Europe</option><option value="cn">cn — China</option></select></div>
+      <div><label class="field" for="email">Email</label><input id="email" type="email" placeholder="you@example.com" autocomplete="username"></div>
+      <div><label class="field" for="password">Password</label><input id="password" type="password" placeholder="••••••••" autocomplete="current-password"></div>
+    </div>
+    <div class="row" id="tokenRow" style="grid-template-columns:1fr auto;align-items:end;margin-top:10px">
+      <div><label class="field" for="tokenInput">Access token (optional, paste instead of login)</label><input id="tokenInput" type="password" placeholder="paste token…"></div>
+      <div class="btnrow" style="margin-top:0">
+        <button id="loginBtn">Login</button>
+        <button id="useTokenBtn" class="ghost">Use token</button>
+        <button id="logoutBtn" class="ghost">Logout</button>
+      </div>
+    </div>
+    <div id="noTokenRow" class="btnrow" style="display:none">
+      <button id="loginBtn2">Login</button>
+      <button id="logoutBtn2" class="ghost">Logout</button>
+    </div>
+    <div class="note" id="authNote">Not logged in.</div>
+    <div class="meta" data-meta></div>
+    <pre class="out" data-out></pre>
+  </section>
+
+  <div class="grid" id="cardsGrid"></div>
+
+  <details class="about">
+    <summary>About this wrapper &amp; adding a provider</summary>
+    <p><strong>Architecture.</strong> Every source implements one contract (<code>app/providers/base.py:FitnessProvider</code>): profile, activities list/detail/download/delete, daily summaries, uploads, login/logout, mock mode. <code>app/main.py</code> generates a router per provider at <code>/api/providers/&lt;name&gt;/…</code> from that contract, plus each provider's extra routes. To add a provider: implement the contract in <code>app/providers/&lt;name&gt;/</code>, add its settings to <code>app/config.py</code>, register it in <code>app/providers/__init__.py</code>, and add its cards to this page's <code>CARDS</code> config. Nothing else changes.</p>
+    <p><strong>COROS.</strong> Unofficial Training Hub REST (<code>teamapi.*.coros.com</code>) — reverse-engineered, rate-limited, tokens invalidate when you log in elsewhere. Plus a proxy to the official COROS MCP server (OAuth token via <code>COROS_MCP_ACCESS_TOKEN</code> or the MCP card). Legacy flat paths (<code>/api/activities</code>, <code>/api/mcp/…</code>) still work. Detail summaries are centi-scaled (÷100); timezones are quarter-hours.</p>
+    <p><strong>Garmin.</strong> Via the <code>garminconnect</code> library (Garmin SSO OAuth). Set <code>GARMIN_EMAIL</code>/<code>GARMIN_PASSWORD</code>; tokens persist to <code>GARMIN_TOKEN_DIR</code> (a Docker volume in compose) so restarts resume silently. Accounts with MFA enabled may fail password login — complete an interactive <code>garth</code> login once and point <code>GARMIN_TOKEN_DIR</code> at its tokenstore. FIT download = the original file Garmin stored.</p>
+    <p><strong>Mock mode.</strong> Per provider: with no credentials configured (or <code>*_MOCK=1</code>) that provider serves synthetic data — watch the tab dots (amber = mock, green = live). The two providers are independent: COROS can be live while Garmin is mocked.</p>
+  </details>
+</main>
+
+<script>
+"use strict";
+const $ = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+const ymd = (v) => (v || "").replaceAll("-", "");
+const isoDay = (d) => d.toISOString().slice(0, 10);
+const B = () => `/api/providers/${P}`;   // base path for active provider
+let P = "coros";
+let providerStatuses = {};
+
+// ---------- card definitions (one list per provider) ----------
+const F = {
+  actId:   { k: "activityId", label: "Activity ID", type: "text", half: true, ph: "from activity list" },
+  sport:   { k: "sportType",  label: "sportType (100=run)", type: "text", half: true, value: "100" },
+  fileT:   { k: "fileType",   label: "File type", type: "select", options: ["fit", "tcx", "gpx", "kml", "csv"] },
+  startD:  { k: "start", label: "Start date", type: "date", half: true },
+  endD:    { k: "end",   label: "End date",   type: "date", half: true },
+  page:    { k: "page",  label: "Page", type: "number", half: true, value: "1" },
+  size:    { k: "size",  label: "Size (1–200)", type: "number", half: true, value: "20" },
+  date1:   { k: "date",  label: "Date", type: "date" },
+  upFile:  { k: "file",  label: "FIT/TCX file", type: "file" },
+};
+const SEND = { label: "Send" }; // key defaults to the card's own id (builder name)
+
+const CARDS = {
+  coros: [
+    { id: "me", title: "Account profile", desc: "GET account/query on Training Hub.", method: "GET", path: "/auth/me", upstream: "account/query", fields: [] },
+    { id: "activities", title: "List activities", desc: "Paginated activity list. Dates reach the API as yyyyMMdd.",
+      method: "GET", path: "/activities", upstream: "activity/query",
+      fields: [F.startD, F.endD, F.page, F.size, { k: "modeList", label: "modeList (sport keys like run,indoorRun or raw codes 100,101)", type: "text", ph: "all sports" }],
+      buttons: [SEND, { key: "activitiesAll", label: "Send — all pages", cls: "ghost" }] },
+    { id: "detail", title: "Activity detail", desc: "Full detail incl. laps and exertion note. Summary values are centi-scaled (÷100).",
+      method: "GET", path: "/activities/{activityId}/detail", upstream: "activity/detail/query",
+      fields: [F.actId, F.sport], note: "Tip: after listing activities, the first result auto-fills these fields." },
+    { id: "download", title: "Activity file download", desc: "Get a signed download URL (FIT/TCX/GPX/KML/CSV), or download the file bytes directly.",
+      method: "GET", path: "/activities/{activityId}/download-url · /download", upstream: "activity/detail/download",
+      fields: [F.actId, F.sport, F.fileT],
+      buttons: [{ key: "dlUrl", label: "Send — get URL" }, { key: "dlFile", label: "Download file", cls: "ghost" }] },
+    { id: "deleteAct", title: "Delete activity", desc: "Deletes by labelId. Upstream call is idempotent — success does not prove the activity existed.",
+      method: "DELETE", path: "/activities/{activityId}", upstream: "activity/delete",
+      fields: [{ k: "activityId", label: "labelId", type: "text", ph: "from activity list" }],
+      buttons: [{ key: "deleteAct", label: "Delete", cls: "danger", confirm: "Delete this activity on COROS? This cannot be undone." }] },
+    { id: "analyse", title: "EvoLab analysis", desc: "Daily training load, base fitness (t28d), RHR, HRV, fatigue zones for a date range.",
+      method: "GET", path: "/analyse", upstream: "analyse/query", fields: [F.startD, F.endD] },
+    { id: "dayDetail", title: "Analyse day detail", desc: "Daily metrics over a range (up to ~24 weeks). Extra query params pass through verbatim.",
+      method: "GET", path: "/analyse/day-detail", upstream: "analyse/dayDetail/query",
+      fields: [F.startD, F.endD, { k: "extra", label: "Extra params (optional, e.g. foo=bar)", type: "text" }] },
+    { id: "dashboard", title: "Dashboard", desc: "Dashboard payload incl. last-7-days sleep HRV (sleepHrvData).",
+      method: "GET", path: "/dashboard", upstream: "dashboard/query", fields: [] },
+    { id: "schedule", title: "Training schedule", desc: "Training calendar entries for a date range.",
+      method: "GET", path: "/training/schedule", upstream: "training/schedule/query",
+      fields: [F.startD, F.endD, { k: "rest", label: "supportRestExercise", type: "number", value: "1" }] },
+    { id: "private", title: "Private profile", desc: "Training Hub dashboard layout preferences (presentation config, not training data).",
+      method: "GET", path: "/profile/private", upstream: "profile/private/query", fields: [] },
+    { id: "uploads", title: "Imports & upload", desc: "List FIT/TCX import jobs, upload a new file (STS → S3 → import), or remove an import.",
+      method: "POST", path: "/uploads/imports · /uploads", upstream: "activity/fit/*",
+      fields: [
+        { k: "size", label: "List size", type: "number", half: true, value: "10" },
+        { k: "importId", label: "Import ID (to delete)", type: "text", half: true, ph: "importId" },
+        F.upFile],
+      buttons: [{ key: "imports", label: "List imports" }, { key: "upload", label: "Upload file" },
+                { key: "deleteImport", label: "Delete import", cls: "danger", confirm: "Remove this import job?" }] },
+    { id: "mcp", title: "Official COROS MCP proxy", desc: "Streamable-HTTP JSON-RPC to mcp.coros.com/mcp. OAuth bearer token: set COROS_MCP_ACCESS_TOKEN on the server or paste one below.",
+      method: "GET", path: "/mcp/status · /tools · /discovery", upstream: "POST /mcp/call",
+      fields: [
+        { k: "mcpToken", label: "MCP bearer token (optional; overrides server env)", type: "password" },
+        { k: "presets", label: "", type: "presets" },
+        { k: "toolName", label: "Tool name", type: "text", ph: "e.g. querySportRecords" },
+        { k: "toolArgs", label: "Arguments (JSON object)", type: "textarea", value: "{}" }],
+      buttons: [{ key: "mcpStatus", label: "Status probe" }, { key: "mcpDiscovery", label: "Discovery", cls: "ghost" },
+                { key: "mcpTools", label: "List tools", cls: "ghost" }, { key: "mcpCall", label: "Call tool" }] },
+  ],
+  garmin: [
+    { id: "me", title: "Account profile", desc: "socialProfile via garminconnect (get_user_profile).",
+      method: "GET", path: "/auth/me", upstream: "userprofile-service/socialProfile", fields: [] },
+    { id: "activities", title: "List activities", desc: "Activities by date range (get_activities_by_date) or newest-first paging. Dates: yyyy-MM-dd.",
+      method: "GET", path: "/activities", upstream: "activitylist-service/activities/search/activities",
+      fields: [F.startD, F.endD, F.page, F.size,
+               { k: "activityType", label: "Activity type key (optional)", type: "text", ph: "running, cycling, swimming…" }],
+      buttons: [SEND, { key: "activitiesAll", label: "Send — all", cls: "ghost" }] },
+    { id: "detail", title: "Activity detail", desc: "Activity summary (get_activity).",
+      method: "GET", path: "/activities/{activityId}/detail", upstream: "activity-service/activity/{id}",
+      fields: [F.actId], note: "Tip: after listing activities, the first result auto-fills this field." },
+    { id: "details", title: "Activity details (laps/charts)", desc: "Rich detail with laps and metric streams (get_activity_details).",
+      method: "GET", path: "/activities/{activityId}/details", upstream: "activity-service/activity/{id}/details",
+      fields: [F.actId,
+               { k: "maxChart", label: "maxChartSize", type: "number", half: true, value: "2000" },
+               { k: "maxPoly", label: "maxPolylineSize", type: "number", half: true, value: "4000" }] },
+    { id: "download", title: "Activity file download", desc: "Garmin serves file bytes directly (no signed URL). fit = original stored file.",
+      method: "GET", path: "/activities/{activityId}/download", upstream: "activity-service/activity/{id}/export/*",
+      fields: [F.actId, F.fileT],
+      buttons: [{ key: "dlUrl", label: "Send — get URL" }, { key: "dlFile", label: "Download file", cls: "ghost" }] },
+    { id: "deleteAct", title: "Delete activity", desc: "Deletes by activityId via garminconnect.",
+      method: "DELETE", path: "/activities/{activityId}", upstream: "activity-service/activity/{id}",
+      fields: [{ k: "activityId", label: "activityId", type: "text", ph: "from activity list" }],
+      buttons: [{ key: "deleteAct", label: "Delete", cls: "danger", confirm: "Delete this activity on Garmin? This cannot be undone." }] },
+    { id: "dailySummary", title: "Daily summary", desc: "Steps, calories, stress, resting HR for one day (get_user_summary).",
+      method: "GET", path: "/wellness/daily-summary", upstream: "wellness-service/wellness/dailySummary", fields: [F.date1] },
+    { id: "sleep", title: "Sleep", desc: "Sleep stages and scores for one day (get_sleep_data).",
+      method: "GET", path: "/wellness/sleep", upstream: "wellness-service/wellness/sleep/data/sleepSummary", fields: [F.date1] },
+    { id: "hrv", title: "HRV", desc: "Last-night HRV summary (get_hrv_data).",
+      method: "GET", path: "/wellness/hrv", upstream: "hrv-service/hrv/daily/{date}", fields: [F.date1] },
+    { id: "stress", title: "Stress", desc: "All-day stress breakdown (get_stress_data).",
+      method: "GET", path: "/wellness/stress", upstream: "wellness-service/wellness/stress/dailySummary", fields: [F.date1] },
+    { id: "stats", title: "Daily stats (combined)", desc: "Combined daily stats (get_stats): steps, calories, stress, HR, HRV, sleep.",
+      method: "GET", path: "/wellness/stats", upstream: "wellness-service (combined)", fields: [F.date1] },
+    { id: "summaries", title: "Daily summaries (range)", desc: "Daily summaries over a range via the generic /summary route (loops get_user_summary, max 62 days).",
+      method: "GET", path: "/summary", upstream: "wellness-service/wellness/dailySummary", fields: [F.startD, F.endD] },
+    { id: "uploads", title: "Upload activity", desc: "Upload a FIT/TCX/GPX file to Garmin Connect (garminconnect upload_activity).",
+      method: "POST", path: "/uploads", upstream: "upload-service/upload",
+      fields: [F.upFile], buttons: [{ key: "upload", label: "Upload file" }] },
+  ],
+};
+
+// ---------- request builders ----------
+const f = (card, name) => { const el = $(`[data-f="${name}"]`, card); return el ? (el.value || "").trim() : ""; };
+const fFile = (card) => { const el = $(`[data-f="file"]`, card); return el && el.files[0] ? el.files[0] : null; };
+function qs(params) {
+  const p = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => { if (v !== "" && v != null) p.set(k, v); });
+  const s = p.toString(); return s ? "?" + s : "";
+}
+const actPath = (card, suffix) => `${B()}/activities/${encodeURIComponent(f(card, "activityId"))}${suffix}`;
+
+const BUILDERS = {
+  me: () => ({ method: "GET", path: `${B()}/auth/me` }),
+  activities: (c) => ({ method: "GET", path: `${B()}/activities` + qs({
+    page: f(c, "page"), size: f(c, "size"),
+    startDate: f(c, "start"), endDate: f(c, "end"),
+    modeList: f(c, "modeList"), sportType: f(c, "activityType") }) }),
+  activitiesAll: (c) => ({ method: "GET", path: `${B()}/activities/all` + qs({
+    startDate: f(c, "start"), endDate: f(c, "end"),
+    modeList: f(c, "modeList"), sportType: f(c, "activityType") }) }),
+  detail: (c) => ({ method: "GET", path: actPath(c, "/detail") + qs({ sportType: f(c, "sportType") }) }),
+  details: (c) => ({ method: "GET", path: actPath(c, "/details") + qs({ maxChart: f(c, "maxChart"), maxPoly: f(c, "maxPoly") }) }),
+  dlUrl: (c) => ({ method: "GET", path: actPath(c, "/download-url") + qs({ sportType: f(c, "sportType"), fileType: f(c, "fileType") || "fit" }) }),
+  dlFile: (c) => ({ method: "GET", path: actPath(c, "/download") + qs({ sportType: f(c, "sportType"), fileType: f(c, "fileType") || "fit" }),
+                    blob: true, filename: `${f(c, "activityId") || "activity"}.${f(c, "fileType") || "fit"}` }),
+  deleteAct: (c) => ({ method: "DELETE", path: actPath(c, "") }),
+  analyse: (c) => ({ method: "GET", path: `${B()}/analyse` + qs({ startDay: ymd(f(c, "start")), endDay: ymd(f(c, "end")) }) }),
+  dayDetail: (c) => {
+    const p = { startDay: ymd(f(c, "start")), endDay: ymd(f(c, "end")) };
+    (f(c, "extra") || "").split("&").forEach(kv => { const [k, v] = kv.split("="); if (k && v != null) p[k.trim()] = v.trim(); });
+    return { method: "GET", path: `${B()}/analyse/day-detail` + qs(p) };
+  },
+  dashboard: () => ({ method: "GET", path: `${B()}/dashboard` }),
+  schedule: (c) => ({ method: "GET", path: `${B()}/training/schedule` + qs({ startDate: ymd(f(c, "start")), endDate: ymd(f(c, "end")), supportRestExercise: f(c, "rest") || "1" }) }),
+  private: () => ({ method: "GET", path: `${B()}/profile/private` }),
+  dailySummary: (c) => ({ method: "GET", path: `${B()}/wellness/daily-summary` + qs({ date: f(c, "date") }) }),
+  sleep: (c) => ({ method: "GET", path: `${B()}/wellness/sleep` + qs({ date: f(c, "date") }) }),
+  hrv: (c) => ({ method: "GET", path: `${B()}/wellness/hrv` + qs({ date: f(c, "date") }) }),
+  stress: (c) => ({ method: "GET", path: `${B()}/wellness/stress` + qs({ date: f(c, "date") }) }),
+  stats: (c) => ({ method: "GET", path: `${B()}/wellness/stats` + qs({ date: f(c, "date") }) }),
+  summaries: (c) => ({ method: "GET", path: `${B()}/summary` + qs({ startDate: f(c, "start"), endDate: f(c, "end") }) }),
+  imports: (c) => ({ method: "POST", path: `${B()}/uploads/imports`, json: { size: Number(f(c, "size") || 10) } }),
+  upload: (c) => {
+    const fd = new FormData(); const file = fFile(c);
+    if (file) fd.append("file", file);
+    return { method: "POST", path: `${B()}/uploads`, formData: fd, needsFile: !file };
+  },
+  deleteImport: (c) => ({ method: "DELETE", path: `${B()}/uploads/imports/${encodeURIComponent(f(c, "importId"))}` }),
+  mcpStatus: () => ({ method: "GET", path: `${B()}/mcp/status` }),
+  mcpDiscovery: () => ({ method: "GET", path: `${B()}/mcp/discovery` }),
+  mcpTools: () => ({ method: "GET", path: `${B()}/mcp/tools` }),
+  mcpCall: (c) => {
+    let args = {};
+    try { args = JSON.parse(f(c, "toolArgs") || "{}"); } catch (e) { args = { _parseError: String(e) }; }
+    return { method: "POST", path: `${B()}/mcp/call`, json: { name: f(c, "toolName"), arguments: args } };
+  },
+};
+
+// ---------- card rendering ----------
+function fieldHtml(fd) {
+  const dataset = `data-f="${fd.k}"`;
+  if (fd.type === "presets") return `<div data-presets><span class="hint">Presets: </span></div>`;
+  let input = "";
+  if (fd.type === "select") {
+    input = `<select ${dataset}>${(fd.options || []).map(o => `<option value="${o}">${o}</option>`).join("")}</select>`;
+  } else if (fd.type === "textarea") {
+    input = `<textarea ${dataset} rows="3">${fd.value || ""}</textarea>`;
+  } else {
+    input = `<input ${dataset} type="${fd.type}" ${fd.ph ? `placeholder="${fd.ph}"` : ""} ${fd.value ? `value="${fd.value}"` : ""} ${fd.type === "file" ? 'accept=".fit,.tcx,.gpx"' : ""}>`;
+  }
+  return `<div><label class="field">${fd.label}</label>${input}</div>`;
+}
+function fieldsHtml(fields) {
+  let html = "", pending = [];
+  const flush = () => { if (pending.length) { html += `<div class="row">${pending.join("")}</div>`; pending = []; } };
+  (fields || []).forEach(fd => {
+    if (fd.type === "presets") { flush(); html += fieldHtml(fd); return; }
+    if (fd.half) { pending.push(fieldHtml(fd)); if (pending.length === 2) flush(); }
+    else { flush(); html += fieldHtml(fd); }
+  });
+  flush();
+  return html;
+}
+function renderCards() {
+  const grid = $("#cardsGrid");
+  grid.innerHTML = (CARDS[P] || []).map(card => {
+    const buttons = (card.buttons || [SEND]).map(b => ({ ...b, key: b.key || card.id }));
+    const btnHtml = buttons.map(b =>
+      `<button class="${b.cls || ""}" data-send="${b.key}" ${b.confirm ? `data-confirm="${b.confirm}"` : ""}>${b.label}</button>`).join("");
+    return `<section class="card" data-card="${card.id}">
+      <h2>${card.title}</h2><div class="desc">${card.desc}</div>
+      <div class="pathline"><span class="method m-${card.method.toLowerCase()}">${card.method}</span>${B()}${card.path} ${card.upstream ? `<span class="upstream">→ ${card.upstream}</span>` : ""}</div>
+      ${fieldsHtml(card.fields)}
+      ${card.note ? `<div class="note">${card.note}</div>` : ""}
+      <div class="btnrow">${btnHtml}<button class="ghost" data-curl="${buttons[0].key}">Copy curl</button></div>
+      <div class="meta" data-meta></div><pre class="out" data-out></pre>
+    </section>`;
+  }).join("");
+  applyDateDefaults(grid);
+  if (P === "coros") initMcpPresets();
+}
+function applyDateDefaults(root) {
+  const today = new Date(), start = new Date(Date.now() - 29 * 864e5);
+  $$('input[type="date"]', root).forEach(el => {
+    const k = el.dataset.f;
+    el.value = isoDay(k === "start" || k === "startDate" ? start : today);
+  });
+}
+
+// ---------- transport ----------
+function headers(extra) {
+  const h = Object.assign({}, extra || {});
+  if (P === "coros") {
+    const tok = $("#tokenInput").value.trim();
+    if (tok) h["X-Coros-Token"] = tok;
+    h["X-Coros-Region"] = $("#region").value;
+    const mcpTokEl = $('[data-f="mcpToken"]');
+    if (mcpTokEl && mcpTokEl.value.trim()) h["Authorization"] = "Bearer " + mcpTokEl.value.trim();
+  }
+  return h;
+}
+function render(cardEl, { status, ms, body, ok }) {
+  $("[data-meta]", cardEl).innerHTML = `<span class="${ok ? "ok" : "err"}">HTTP ${status}</span> <span class="dim">· ${ms} ms</span>`;
+  $("[data-out]", cardEl).textContent = typeof body === "string" ? body : JSON.stringify(body, null, 2);
+}
+async function request(cardEl, spec) {
+  const btns = $$("[data-send]", cardEl); btns.forEach(b => b.disabled = true);
+  const t0 = performance.now();
+  try {
+    const resp = await fetch(spec.path, {
+      method: spec.method || "GET",
+      headers: headers(spec.json ? { "Content-Type": "application/json" } : undefined),
+      body: spec.json ? JSON.stringify(spec.json) : (spec.formData || undefined),
+    });
+    const ms = Math.round(performance.now() - t0);
+    if (spec.blob) {
+      if (!resp.ok) { render(cardEl, { status: resp.status, ms, body: await resp.text(), ok: false }); return null; }
+      const blob = await resp.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = spec.filename || "activity.fit";
+      a.click(); URL.revokeObjectURL(a.href);
+      render(cardEl, { status: resp.status, ms, body: `Downloaded ${blob.size} bytes as ${a.download}`, ok: true });
+      return null;
+    }
+    const text = await resp.text();
+    let body; try { body = JSON.parse(text); } catch { body = text; }
+    render(cardEl, { status: resp.status, ms, body, ok: resp.ok });
+    return body;
+  } catch (err) {
+    render(cardEl, { status: 0, ms: Math.round(performance.now() - t0), body: String(err), ok: false });
+    return null;
+  } finally { btns.forEach(b => b.disabled = false); }
+}
+function curlFor(spec) {
+  let cmd = `curl -s -X ${spec.method || "GET"} "${location.origin}${spec.path}"`;
+  if (P === "coros") {
+    const tok = $("#tokenInput").value.trim();
+    if (tok) cmd += ` \\\n  -H "X-Coros-Token: ${tok}"`;
+  }
+  if (spec.json) cmd += ` \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(spec.json)}'`;
+  return cmd;
+}
+function fillFromActivity(item) {
+  if (!item) return;
+  const id = item.labelId || item.activityId;
+  if (!id) return;
+  $$('[data-f="activityId"]').forEach(el => { el.value = String(id); });
+  const sport = item.sportType != null ? String(item.sportType)
+    : (item.activityType && item.activityType.typeId != null ? String(item.activityType.typeId) : null);
+  if (sport != null) $$('[data-f="sportType"]').forEach(el => { el.value = sport; });
+}
+
+// ---------- events (delegated, survives re-renders) ----------
+document.addEventListener("click", async (ev) => {
+  const sendBtn = ev.target.closest("[data-send]");
+  const curlBtn = ev.target.closest("[data-curl]");
+  if (curlBtn) {
+    const cardEl = curlBtn.closest("[data-card]");
+    const cmd = curlFor(BUILDERS[curlBtn.dataset.curl](cardEl));
+    try { await navigator.clipboard.writeText(cmd); curlBtn.textContent = "Copied!"; }
+    catch { prompt("Copy this curl command:", cmd); }
+    setTimeout(() => curlBtn.textContent = "Copy curl", 1500);
+    return;
+  }
+  if (!sendBtn) return;
+  const key = sendBtn.dataset.send;
+  const cardEl = sendBtn.closest("[data-card]");
+  if (sendBtn.dataset.confirm && !confirm(sendBtn.dataset.confirm)) return;
+  if (!BUILDERS[key]) { render(cardEl, { status: 0, ms: 0, body: `UI bug: no builder for "${key}"`, ok: false }); return; }
+  const spec = BUILDERS[key](cardEl);
+  if (spec.needsFile) { render(cardEl, { status: 422, ms: 0, body: "Choose a .fit/.tcx/.gpx file first.", ok: false }); return; }
+  if (key === "mcpCall" && spec.json.arguments && spec.json.arguments._parseError) {
+    render(cardEl, { status: 422, ms: 0, body: "Arguments JSON parse error: " + spec.json.arguments._parseError, ok: false });
+    return;
+  }
+  const body = await request(cardEl, spec);
+  if ((key === "activities" || key === "activitiesAll") && body) {
+    const items = body.dataList || body.activities;
+    if (Array.isArray(items) && items[0]) fillFromActivity(items[0]);
+  }
+  if (key === "mcpTools" && body && Array.isArray(body.tools)) renderMcpChips(body.tools);
+});
+
+// ---------- MCP presets ----------
+const MCP_PRESETS = [
+  ["queryUserInfo", {}], ["queryDevices", {}], ["querySportRecords", { limit: 5 }],
+  ["querySleepOverview", { days: 7 }], ["querySleepHrv", { days: 7 }],
+  ["queryRecoveryStatus", {}], ["queryFitnessAssessmentOverview", {}],
+  ["queryTrainingSchedule", {}], ["queryDailyHealthData", { days: 7 }],
+];
+function mcpCard() { return $('[data-card="mcp"]'); }
+function setTool(name, argsJson) {
+  const c = mcpCard(); if (!c) return;
+  $('[data-f="toolName"]', c).value = name;
+  $('[data-f="toolArgs"]', c).value = argsJson;
+}
+function chipBtn(label, title, onClick) {
+  const b = document.createElement("button"); b.type = "button"; b.className = "chip";
+  b.textContent = label; b.title = title || "";
+  b.addEventListener("click", onClick); return b;
+}
+function initMcpPresets() {
+  const wrap = $('[data-presets]', mcpCard()); if (!wrap) return;
+  MCP_PRESETS.forEach(([name, args]) => wrap.appendChild(
+    chipBtn(name, "", () => setTool(name, JSON.stringify(args)))));
+}
+function renderMcpChips(tools) {
+  const wrap = $('[data-presets]', mcpCard()); if (!wrap) return;
+  wrap.innerHTML = '<span class="hint">Tools: </span>';
+  tools.forEach(t => wrap.appendChild(chipBtn(t.name, t.description || "", () => setTool(t.name, "{}"))));
+}
+
+// ---------- provider tabs + status ----------
+function renderTabs() {
+  const wrap = $("#providerTabs");
+  const order = Object.keys(providerStatuses).length ? Object.keys(providerStatuses) : ["coros", "garmin"];
+  const labels = { coros: "COROS", garmin: "Garmin" };
+  wrap.innerHTML = "";
+  order.forEach(name => {
+    const st = providerStatuses[name];
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ptab" + (name === P ? " active" : "") + (st && !st.mock ? " live" : "");
+    b.innerHTML = `<span class="dot"></span>${labels[name] || name}` +
+      (st ? `<span class="mode">${st.mock ? "MOCK" : "LIVE"}</span>` : "");
+    b.addEventListener("click", () => switchProvider(name));
+    wrap.appendChild(b);
+  });
+}
+async function refreshStatus() {
+  try {
+    const r = await fetch("/api/providers");
+    const data = await r.json();
+    providerStatuses = {};
+    (data.providers || []).forEach(s => { providerStatuses[s.provider] = s; });
+  } catch (e) { /* keep previous */ }
+  renderTabs();
+  const s = providerStatuses[P];
+  const pill = $("#statusPill");
+  if (!s) { $("#statusText").textContent = "status unavailable"; return; }
+  pill.classList.toggle("live", !s.mock);
+  const who = s.displayName || P;
+  $("#statusText").textContent = s.mock
+    ? `${who} · MOCK`
+    : `${who} · LIVE · ${s.loggedIn ? (s.email || "logged in") : "not logged in"}`;
+  $("#authNote").textContent = s.loggedIn
+    ? `Logged in to ${who}. Session held in server memory${P === "coros" ? " — logging into the Training Hub elsewhere may invalidate the token" : ""}.`
+    : (s.mock
+      ? `${who} mock mode: no credentials configured. Log in above (real API) or set ${P.toUpperCase()}_EMAIL/${P.toUpperCase()}_PASSWORD in .env.`
+      : `Not logged in to ${who}. Log in above or set ${P.toUpperCase()}_EMAIL/${P.toUpperCase()}_PASSWORD in .env.`);
+}
+function switchProvider(name) {
+  P = name;
+  const isCoros = name === "coros";
+  $("#regionWrap").style.display = isCoros ? "" : "none";
+  $("#loginRow").style.gridTemplateColumns = isCoros ? "180px 1fr 1fr" : "1fr 1fr";
+  $("#tokenRow").style.display = isCoros ? "" : "none";
+  $("#noTokenRow").style.display = isCoros ? "none" : "";
+  $("#authTitle").textContent = `${isCoros ? "COROS" : "Garmin"} authentication`;
+  $("#authDesc").textContent = isCoros
+    ? "Login with your COROS Training Hub email/password (MD5-hashed by the server), or paste an existing access token. The token is kept in server memory and also sent as X-Coros-Token on UI requests."
+    : "Login with your Garmin Connect email/password. The session (OAuth tokens) is kept in server memory and persisted to GARMIN_TOKEN_DIR when configured. Accounts with MFA may need a one-time interactive garth login — see About below.";
+  renderCards();
+  renderTabs();
+  refreshStatus();
+}
+
+// ---------- auth wiring ----------
+$("#loginBtn").addEventListener("click", doLogin);
+$("#loginBtn2").addEventListener("click", doLogin);
+async function doLogin() {
+  const authCard = $('[data-card="auth"]');
+  const body = await request(authCard, {
+    method: "POST", path: `${B()}/auth/login`,
+    json: { email: $("#email").value.trim(), password: $("#password").value,
+            region: P === "coros" ? $("#region").value : undefined },
+  });
+  if (P === "coros" && body && body.accessToken) {
+    $("#tokenInput").value = body.accessToken;
+    localStorage.setItem("corosToken", body.accessToken);
+  }
+  refreshStatus();
+}
+$("#useTokenBtn").addEventListener("click", async () => {
+  const token = $("#tokenInput").value.trim();
+  if (!token) { alert("Paste an access token first."); return; }
+  localStorage.setItem("corosToken", token);
+  await request($('[data-card="auth"]'), { method: "POST", path: `${B()}/auth/token`,
+    json: { accessToken: token, region: $("#region").value } });
+  refreshStatus();
+});
+async function doLogout() {
+  await request($('[data-card="auth"]'), { method: "POST", path: `${B()}/auth/logout`, json: {} });
+  $("#tokenInput").value = ""; localStorage.removeItem("corosToken");
+  refreshStatus();
+}
+$("#logoutBtn").addEventListener("click", doLogout);
+$("#logoutBtn2").addEventListener("click", doLogout);
+
+// ---------- init ----------
+const savedToken = localStorage.getItem("corosToken") || "";
+if (savedToken) $("#tokenInput").value = savedToken;
+switchProvider("coros");
+</script>
+</body>
+</html>
