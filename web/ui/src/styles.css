@@ -213,9 +213,8 @@ code.mono, .mono {
 .auth-form { display: grid; gap: 14px; }
 .auth-form .btn { width: 100%; }
 
-.provider-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
+.provider-logo {
+  display: block;
+  height: 26px;
+  width: auto;
 }
-.provider-title svg { display: block; flex: none; }

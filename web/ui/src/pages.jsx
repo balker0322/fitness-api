@@ -387,23 +387,6 @@ export function SchedulePage() {
 
 /* ---------------- accounts ---------------- */
 
-function CorosLogo() {
-  return (
-    <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <path d="M3 26 L12 7 L17 16 L20.5 11 L29 26 Z" fill="#00A9E0" />
-    </svg>
-  );
-}
-
-function GarminLogo() {
-  return (
-    <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <path d="M16 4 L29 27 L3 27 Z" fill="none" stroke="#0072BC" strokeWidth="3" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-
 export function AccountsPage({ me, reloadMe }) {
   const [garmin, setGarmin] = useState({ email: '', password: '' });
   const [coros, setCoros] = useState({ email: '', password: '' });
@@ -473,7 +456,7 @@ export function AccountsPage({ me, reloadMe }) {
       <div className="grid grid-2">
         <section className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span className="provider-title"><CorosLogo /><h3 style={{ margin: 0 }}>COROS</h3></span>
+            <img className="provider-logo" src="/assets/logos/coros.png" alt="COROS" />
             {byProvider.coros ? (
               <span className="badge ok"><span className="dot ok" />Connected</span>
             ) : (
@@ -503,7 +486,7 @@ export function AccountsPage({ me, reloadMe }) {
 
         <section className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span className="provider-title"><GarminLogo /><h3 style={{ margin: 0 }}>Garmin</h3></span>
+            <img className="provider-logo" src="/assets/logos/garmin.svg" alt="Garmin" />
             {byProvider.garmin ? (
               <span className="badge ok"><span className="dot ok" />Connected</span>
             ) : (
