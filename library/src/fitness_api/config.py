@@ -17,16 +17,6 @@ BASE_URL_BY_REGION = {
     "cn": "https://teamcnapi.coros.com",
 }
 
-# Official COROS MCP endpoints per account region.
-MCP_URL_BY_REGION = {
-    "en": "https://mcpus.coros.com/mcp",
-    "eu": "https://mcpeu.coros.com/mcp",
-    "cn": "https://mcpcn.coros.com/mcp",
-}
-
-DEFAULT_MCP_URL = "https://mcp.coros.com/mcp"
-
-
 def _mock_enabled(mode: str, has_credentials: bool) -> bool:
     """'1' always mocks, '0' never, anything else (auto) mocks without creds."""
     if mode == "1":
@@ -43,8 +33,6 @@ class CorosSettings:
     password: str = ""
     access_token: str = ""
     base_url_override: str = ""
-    mcp_url: str = DEFAULT_MCP_URL
-    mcp_access_token: str = ""
     # "auto" | "1" | "0" — auto mocks when no live credentials are configured.
     mock_mode: str = "auto"
     http_timeout: float = 30.0
@@ -57,14 +45,7 @@ class CorosSettings:
 
     @property
     def has_credentials(self) -> bool:
-        # An MCP OAuth token alone is a live credential: without it here,
-        # "auto" mock mode would silently replace real MCP calls with
-        # canned mock responses for OAuth-only connections.
-        return (
-            bool(self.access_token)
-            or bool(self.mcp_access_token)
-            or bool(self.email and self.password)
-        )
+        return bool(self.access_token) or bool(self.email and self.password)
 
     @property
     def mock_enabled(self) -> bool:
@@ -116,10 +97,6 @@ def _load_coros(env: dict[str, str]) -> CorosSettings:
     if region not in BASE_URL_BY_REGION:
         region = "en"
 
-    mcp_url = env.get("COROS_MCP_URL", "").strip()
-    if not mcp_url:
-        mcp_url = MCP_URL_BY_REGION.get(region, DEFAULT_MCP_URL)
-
     try:
         timeout = float(env.get("COROS_HTTP_TIMEOUT", "30"))
     except ValueError:
@@ -131,8 +108,6 @@ def _load_coros(env: dict[str, str]) -> CorosSettings:
         password=env.get("COROS_PASSWORD", ""),
         access_token=env.get("COROS_ACCESS_TOKEN", "").strip(),
         base_url_override=env.get("COROS_BASE_URL", "").strip().rstrip("/"),
-        mcp_url=mcp_url,
-        mcp_access_token=env.get("COROS_MCP_ACCESS_TOKEN", "").strip(),
         mock_mode=env.get("COROS_MOCK", "auto").strip().lower() or "auto",
         http_timeout=timeout,
     )

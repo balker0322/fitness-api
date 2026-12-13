@@ -23,16 +23,12 @@ from fitness_web.config import WebSettings
 from fitness_web.facade import FacadeAuthRequired, FacadeError, FacadeNotFound, FitnessFacade
 from fitness_web.db import ProviderConnection, User, make_engine, make_session_factory
 from fitness_web.providers import (
-    complete_coros_oauth,
     connect_coros,
     connect_garmin,
-    coros_mcp_status,
     decrypt_creds,
     delete_connection,
     get_connection,
-    merge_coros_mcp_creds,
     save_connection,
-    start_coros_oauth,
 )
 from fitness_web.security import (
     generate_mcp_token,
@@ -172,15 +168,16 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
             "status": c.status,
             "email": c.external_email,
             "lastValidatedAt": c.last_validated_at.isoformat() if c.last_validated_at else None,
-            "mcpAuthorized": None,
-            "mcpExpiresAt": None,
             "restAuthorized": None,
         }
         if c.provider == "coros":
             try:
-                item.update(coros_mcp_status(decrypt_creds(settings, c)))
+                _creds = decrypt_creds(settings, c)
+                item["restAuthorized"] = bool(
+                    _creds.get("password") or _creds.get("access_token")
+                )
             except Exception:
-                item["mcpAuthorized"] = False
+                item["restAuthorized"] = False
         return item
 
     def me_payload(db: Session, user: User) -> dict:
@@ -297,71 +294,8 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=f"Provider error: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - surface a clean 502 to the UI
             raise HTTPException(status_code=502, detail=f"Connection failed: {exc}") from exc
-        if provider_name == "coros":
-            existing = get_connection(db, user.id, "coros")
-            if existing is not None:
-                try:
-                    creds = merge_coros_mcp_creds(decrypt_creds(settings, existing), creds)
-                except Exception:
-                    pass
         conn = save_connection(db, settings, user, provider_name, creds, external_email=email, external_id=external_id)
         return me_payload(db, user) | {"connected": conn.provider}
-
-    @app.post("/api/connections/coros/oauth/start")
-    async def coros_oauth_start(
-        request: Request,
-        payload: dict,
-        user: User = Depends(current_user),
-        db: Session = Depends(get_db),
-    ):
-        region = (payload or {}).get("region") or "en"
-        # Browser authorization is an add-on: email/password must be
-        # connected first (it is required to add COROS at all).
-        existing = get_connection(db, user.id, "coros")
-        has_rest_creds = False
-        if existing is not None:
-            try:
-                _creds = decrypt_creds(settings, existing)
-                has_rest_creds = bool(_creds.get("password") or _creds.get("access_token"))
-            except Exception:
-                has_rest_creds = False
-        if not has_rest_creds:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Connect COROS with your email and password first "
-                    "(required), then authorize browser access if you "
-                    "want MCP features."
-                ),
-            )
-        redirect_uri = public_base(request) + "/api/connections/coros/oauth/callback"
-        try:
-            url, expires_at = await start_coros_oauth(db, settings, user, region, redirect_uri)
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=502, detail=f"COROS authorization could not be started: {exc}") from exc
-        return {"url": url, "authorizationUrl": url, "expiresAt": expires_at.isoformat()}
-
-    @app.get("/api/connections/coros/oauth/callback")
-    async def coros_oauth_callback(code: str = "", state: str = "", db: Session = Depends(get_db)):
-        def _page(ok: bool, message: str) -> str:
-            title = "COROS connected" if ok else "COROS authorization failed"
-            script = "<script>setTimeout(() => window.close(), 1500);</script>" if ok else ""
-            return (
-                "<!doctype html><html><head><meta charset='utf-8'>"
-                f"<title>{title}</title></head><body style='font-family:sans-serif'>"
-                f"<h2>{title}</h2><p>{html.escape(message)}</p>{script}</body></html>"
-            )
-
-        try:
-            await complete_coros_oauth(db, settings, code, state)
-        except ValueError as exc:
-            return HTMLResponse(_page(False, str(exc)), status_code=400)
-        except Exception:  # noqa: BLE001 - don't leak upstream detail to the browser
-            return HTMLResponse(
-                _page(False, "The authorization could not be completed. Please try again from the dashboard."),
-                status_code=502,
-            )
-        return HTMLResponse(_page(True, "Workout access authorized. You can close this tab and return to your agent."))
 
     @app.post("/api/connections/coros")
     async def connect_coros_ep(payload: dict, user: User = Depends(current_user), db: Session = Depends(get_db)):

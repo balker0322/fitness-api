@@ -372,75 +372,8 @@ _COROS_SECTION_TYPE = {
 }
 
 
-def canonical_to_coros(w: WorkoutInput) -> dict[str, Any]:
-    """Translate to the COROS MCP course schema (the only write path):
-    {courseName, courseDescription, sportType (1/2/5), sections[]}.
-    MCP sections are single-target blocks ({sectionType, targetType,
-    targetValue}) with no repeat support server-side, so each canonical
-    step becomes a section and segment repeats are expanded."""
-    if w.sport == "strength":
-        # Probed live: COROS MCP itself reports sport type 4
-        # (Strength) "cannot be expressed by MCP (only running,
-        # cycling and trail running)" and returns no sections.
-        raise ValueError(
-            "COROS cannot create strength workouts via MCP (sport "
-            "type 4 is not expressible in the COROS course schema). "
-            "Strength on COROS is written via the Training Hub REST "
-            "path instead (facade create_scheduled_workout) when "
-            "email/password credentials are connected."
-        )
-    if w.sport not in COROS_SPORT_CODES or COROS_SPORT_CODES[w.sport] not in (1, 2, 5):
-        raise ValueError(
-            f"Sport '{w.sport}' cannot be created as a workout here. "
-            "Supported: running, cycling, trail_running."
-        )
-    sections: list[dict[str, Any]] = []
-    for seg in w.segments:
-        seg_sections: list[dict[str, Any]] = []
-        for st in seg.steps:
-            section: dict[str, Any] = {
-                "sectionType": _COROS_SECTION_TYPE.get(st.intensity or "", 2),
-            }
-            if st.kind == "duration":
-                section["targetType"] = 2
-                section["targetValue"] = int(st.duration_seconds or 0)
-            elif st.kind == "distance":
-                section["targetType"] = 1
-                section["targetValue"] = int(st.distance_meters or 0)
-            else:  # lap -> free mode, no target value
-                section["targetType"] = 4
-            if (
-                st.pace_min_seconds_per_km is not None
-                and st.pace_max_seconds_per_km is not None
-            ):
-                # COROS pace intensity (schema probed live): type 2,
-                # values are pace bounds in sec/km (start=fast, end=slow).
-                section["intensityType"] = 2
-                section["intensityValueStart"] = int(
-                    round(st.pace_min_seconds_per_km)
-                )
-                section["intensityValueEnd"] = int(
-                    round(st.pace_max_seconds_per_km)
-                )
-            seg_sections.append(section)
-        for _ in range(max(seg.repeat, 1)):
-            sections.extend(dict(s) for s in seg_sections)
-    return {
-        "courseName": w.name,
-        "courseDescription": w.description or w.name,
-        "sportType": COROS_SPORT_CODES[w.sport],
-        "sections": sections,
-    }
-
-
-# -- COROS Training Hub REST strength ------------------------------------
-# COROS strength workouts are catalogue-exercise programs:
-# {name, sportType: 4, exercises: [{originId (catalogue id), sets,
-# targetType (2=timed seconds, 3=reps), targetValue, restType/restValue
-# (between sets), sortNo}]}. Canonical free-text movements are matched
-# to catalogue entries by their sid (sid_strength_<movement...>).
-
 _COROS_SID_PREFIX = "sid_strength_"
+
 
 
 def _singular_token(token: str) -> str:
@@ -452,24 +385,6 @@ def _singular_token(token: str) -> str:
         return token[:-1]
     return token
 
-
-def _movement_tokens(text: str) -> set[str]:
-    import re
-
-    return {_singular_token(t) for t in re.findall(r"[a-z0-9]+", str(text).lower())}
-
-
-def _coros_sid_suffix(overview: Any) -> str:
-    text = str(overview or "")
-    return text[len(_COROS_SID_PREFIX):] if text.startswith(_COROS_SID_PREFIX) else text
-
-
-def _coros_movement_display(overview: Any) -> str:
-    words = _coros_sid_suffix(overview).replace("_", " ").split()
-    if not words:
-        return str(overview or "Exercise")
-    words[-1] = _singular_token(words[-1])
-    return " ".join(w.capitalize() for w in words)
 
 
 def _match_coros_catalogue(movement: str, catalogue: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -504,6 +419,28 @@ def _match_coros_catalogue(movement: str, catalogue: list[dict[str, Any]]) -> di
         if best_key is None or key < best_key:
             best, best_key = entry, key
     return best
+
+
+
+def _movement_tokens(text: str) -> set[str]:
+    import re
+
+    return {_singular_token(t) for t in re.findall(r"[a-z0-9]+", str(text).lower())}
+
+
+def _coros_sid_suffix(overview: Any) -> str:
+    text = str(overview or "")
+    return text[len(_COROS_SID_PREFIX):] if text.startswith(_COROS_SID_PREFIX) else text
+
+
+
+def _coros_movement_display(overview: Any) -> str:
+    words = _coros_sid_suffix(overview).replace("_", " ").split()
+    if not words:
+        return str(overview or "Exercise")
+    words[-1] = _singular_token(words[-1])
+    return " ".join(w.capitalize() for w in words)
+
 
 
 def canonical_to_coros_rest(w: WorkoutInput, catalogue: list[dict[str, Any]]) -> dict[str, Any]:
@@ -826,7 +763,10 @@ def coros_rest_endurance_to_canonical(entry: dict[str, Any]) -> dict[str, Any]:
 def translate_create(provider_name: str, w: WorkoutInput) -> dict[str, Any]:
     if provider_name == "garmin":
         return canonical_to_garmin(w)
-    return canonical_to_coros(w)
+    raise ValueError(
+        "COROS workouts are created via Training Hub REST programs; "
+        "the facade translates canonical workouts to REST payloads."
+    )
 
 
 # -- native -> canonical --------------------------------------------------------------
@@ -957,6 +897,33 @@ def _parse_coros_step(step: dict[str, Any]) -> dict[str, Any]:
     return {"kind": "open", "intensity": intensity}
 
 
+def _coros_mcp_step(section: dict[str, Any]) -> dict[str, Any]:
+    """One MCP section ({sectionType, targetType, targetValue}) as a
+    canonical step. targetType: 1=distance, 2=duration, 3=elevation, 4=free."""
+    step: dict[str, Any] = {
+        "intensity": _COROS_SECTION_INTENSITY.get(section.get("sectionType"), "active"),
+    }
+    target_type = section.get("targetType")
+    value = section.get("targetValue")
+    if target_type == 2:
+        step.update(kind="duration", duration_seconds=value)
+    elif target_type == 1:
+        step.update(kind="distance", distance_meters=value)
+    else:
+        step.update(kind="lap")
+    if section.get("intensityType") == 2:
+        # Pace intensity: sec/km bounds (start=fast/min, end=slow/max).
+        start, end = section.get("intensityValueStart"), section.get("intensityValueEnd")
+        try:
+            if start is not None and end is not None:
+                step["pace_min_seconds_per_km"] = float(start)
+                step["pace_max_seconds_per_km"] = float(end)
+        except (TypeError, ValueError):
+            pass
+    return step
+
+
+
 def coros_to_canonical(course: dict[str, Any]) -> dict[str, Any]:
     name = course.get("name") or course.get("workoutName") or course.get("courseName") or "Untitled workout"
     sport = canonical_sport_from_coros_code(course.get("sportType"))
@@ -1000,32 +967,6 @@ def coros_to_canonical(course: dict[str, Any]) -> dict[str, Any]:
 
 
 _COROS_SECTION_INTENSITY = {1: "warmup", 2: "active", 3: "recovery", 4: "cooldown"}
-
-
-def _coros_mcp_step(section: dict[str, Any]) -> dict[str, Any]:
-    """One MCP section ({sectionType, targetType, targetValue}) as a
-    canonical step. targetType: 1=distance, 2=duration, 3=elevation, 4=free."""
-    step: dict[str, Any] = {
-        "intensity": _COROS_SECTION_INTENSITY.get(section.get("sectionType"), "active"),
-    }
-    target_type = section.get("targetType")
-    value = section.get("targetValue")
-    if target_type == 2:
-        step.update(kind="duration", duration_seconds=value)
-    elif target_type == 1:
-        step.update(kind="distance", distance_meters=value)
-    else:
-        step.update(kind="lap")
-    if section.get("intensityType") == 2:
-        # Pace intensity: sec/km bounds (start=fast/min, end=slow/max).
-        start, end = section.get("intensityValueStart"), section.get("intensityValueEnd")
-        try:
-            if start is not None and end is not None:
-                step["pace_min_seconds_per_km"] = float(start)
-                step["pace_max_seconds_per_km"] = float(end)
-        except (TypeError, ValueError):
-            pass
-    return step
 
 
 def native_to_canonical(provider_name: str, native: dict[str, Any]) -> dict[str, Any]:

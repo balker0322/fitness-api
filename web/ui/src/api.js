@@ -42,8 +42,6 @@ export const api = {
   deleteWorkout: (id) => req(`/api/data/workouts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   schedule: (params = {}) => req(`/api/data/schedule${qs(params)}`),
 
-  corosOauthStart: (region) =>
-    req('/api/connections/coros/oauth/start', { method: 'POST', ...json({ region }) }),
   connectGarmin: (email, password) =>
     req('/api/connections/garmin', { method: 'POST', ...json({ email, password }) }),
   connectCoros: (email, password) =>

@@ -65,7 +65,7 @@ app = FastAPI(
     title="Fitness Watch API Wrapper",
     description=(
         "FastAPI gateway over multiple fitness-data providers (COROS Training Hub "
-        "REST + official COROS MCP, Garmin Connect). Routes are generated per "
+        "Training Hub REST, Garmin Connect). Routes are generated per "
         "provider at /api/providers/<name>/...; mock mode (synthetic data) is "
         "active per provider when no credentials are configured."
     ),
@@ -382,7 +382,7 @@ def build_provider_router(
 for _name, _provider in providers.items():
     app.include_router(build_provider_router(_provider, f"/api/providers/{_name}"))
 
-# Legacy alias: keep the original flat COROS paths (/api/activities, /api/mcp/...)
+# Legacy alias: keep the original flat COROS paths (/api/activities...)
 # working. Hidden from the OpenAPI schema to avoid duplicate operation ids.
 if "coros" in providers:
     app.include_router(
@@ -440,7 +440,6 @@ async def meta() -> dict[str, Any]:
         "sportTypes": SPORT_TYPE_API_VALUES,
         "fileTypes": FILE_TYPE_API_VALUES,
         "regions": coros_regions,
-        "mcpUrl": settings.coros.mcp_url,
         # Garmin specifics.
         "garminFileTypes": GARMIN_FILE_TYPES,
     }

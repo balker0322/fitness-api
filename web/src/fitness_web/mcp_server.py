@@ -106,8 +106,7 @@ def build_mcp_server() -> FastMCP:
     async def get_capabilities() -> dict[str, Any]:
         """Describe the connected fitness account: whether it's connected,
         whether authorization is still valid, and which operations
-        (profile, activities, scheduled workouts, browser
-        authorization) are available. Call this to learn what's
+        (profile, activities, scheduled workouts) are available. Call this to learn what's
         possible before attempting an operation.
 
         Terminology used by all tools: activities are recorded
@@ -117,12 +116,12 @@ def build_mcp_server() -> FastMCP:
 
     @mcp.tool()
     async def connect_account() -> dict[str, Any]:
-        """Start browser authorization for the connected account.
+        """Explain how to connect a provider account.
 
-        Returns a sign-in link (authorizationUrl) and instructions. Give
-        the link to the user, have them open it, sign in, and allow
-        access; then retry the original request. Use this when another
-        tool reports that browser authorization is required.
+        COROS and Garmin accounts connect with email/password on the
+        web app Accounts page. Returns instructions to relay to the
+        user; use this when another tool reports that authorization
+        is required.
         """
         return await _run(lambda f: f.connect_account())
 
@@ -213,11 +212,9 @@ def build_mcp_server() -> FastMCP:
         [{"kind": "reps", "reps": 12, "movement": "Squat"},
         {"kind": "reps", "reps": 10, "movement": "Push Up"},
         {"kind": "duration", "duration_seconds": 60, "intensity":
-        "rest"}]}. On COROS, strength cannot be expressed via MCP
-        (sport type 4), so scheduled strength is written via the
-        Training Hub REST path instead — this needs COROS
-        email/password connected (Accounts page); browser MCP
-        authorization alone is not enough. COROS maps each movement
+        "rest"}]}. On COROS all workouts are written via the
+        Training Hub REST path, which needs an email/password
+        connection (Accounts page). COROS maps each movement
         to its exercise catalogue by name (Squat, Push Up, Plank,
         Deadlift, ...): segment repeat becomes sets, a rest step
         after an exercise becomes its between-set rest, timed steps

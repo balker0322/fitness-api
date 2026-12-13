@@ -37,13 +37,10 @@ from fitness_web.config import WebSettings
 from fitness_web.db import ProviderConnection, User, WorkoutTombstone
 from fitness_web.providers import (
     build_provider,
-    coros_mcp_status,
     decrypt_creds,
-    ensure_coros_mcp_token,
     get_connection,
     persist_garmin_tokens,
     relogin_coros,
-    start_coros_oauth,
 )
 from fitness_web.security import sign_payload, verify_payload
 
@@ -63,13 +60,13 @@ class FacadeNotFound(FacadeError):
 
 
 class FacadeAuthRequired(FacadeError):
-    """The connected account needs browser (re)authorization."""
+    """The connected account needs (re)authorization."""
 
 
 AUTH_REQUIRED_MSG = (
-    "Browser authorization is required for the connected account. "
-    "Call connect_account to get a sign-in link, have the user open it "
-    "and finish signing in, then retry."
+    "Re-authorization is required for the connected account. "
+    "Call connect_account for sign-in guidance, have the user reconnect "
+    "in the web app, then retry."
 )
 
 
@@ -361,32 +358,11 @@ class FitnessFacade:
             return False
         return bool(creds.get("access_token") or creds.get("password"))
 
-    def _coros_has_password(self) -> bool:
-        """True when a COROS password is stored (REST-primary writes).
-
-        Connections carrying only an MCP browser authorization keep
-        the MCP write path; email/password connections (required for
-        new COROS connections) write via REST.
-        """
-        conn = get_connection(self.session, self.user.id, "coros")
-        if conn is None:
-            return False
-        try:
-            creds = decrypt_creds(self.settings, conn)
-        except Exception:
-            return False
-        return bool(creds.get("password"))
-
     def _is_authorized(self, conn: ProviderConnection) -> bool:
         if conn.provider == "coros":
             try:
                 creds = decrypt_creds(self.settings, conn)
-                status = coros_mcp_status(creds)
-                return bool(
-                    status.get("mcpTokenValid")
-                    or status.get("restAuthorized")
-                    or creds.get("mcp_refresh_token")
-                )
+                return bool(creds.get("password") or creds.get("access_token"))
             except Exception:
                 return False
         return conn.status == "connected"
@@ -396,11 +372,6 @@ class FitnessFacade:
         if conn is None:
             raise FacadeError("No fitness provider is connected. Connect one in the web app first.")
         creds = decrypt_creds(self.settings, conn)
-        if provider_name == "coros":
-            try:
-                creds = await ensure_coros_mcp_token(self.session, self.settings, conn)
-            except Exception:
-                pass  # keep stored creds; auth failures surface via _execute
         provider = build_provider(self.settings, provider_name, creds)
         await provider.startup()
         return provider, conn, creds
@@ -416,9 +387,7 @@ class FitnessFacade:
                     "Reconnect it in the web app."
                 ) from exc
             if not creds.get("password"):
-                # Nothing to silently re-login with: the missing piece is
-                # browser authorization (e.g. COROS MCP OAuth), not the
-                # Training Hub session.
+                # Nothing to silently re-login with (no stored password).
                 raise FacadeAuthRequired(AUTH_REQUIRED_MSG) from exc
             try:
                 provider = await relogin_coros(self.session, self.settings, conn)
@@ -485,14 +454,14 @@ class FitnessFacade:
             return True
         return bool(name and name.startswith(DELETED_MARKER))
 
-    # browser authorization / connection status
+    # connection status
 
     async def connect_account(self) -> dict[str, Any]:
-        """Start browser authorization for the connected account.
+        """Explain how to connect the account that needs sign-in.
 
-        The server picks the account that supports browser sign-in
+        The server picks the account that needs sign-in
         (using the region stored on its connection); callers never
-        choose a provider. When browser authorization doesn't apply,
+        choose a provider. When sign-in doesn't apply,
         returns dashboard guidance instead.
         """
         base = (self.base_url or self.settings.public_base_url or "").rstrip("/")
@@ -507,28 +476,14 @@ class FitnessFacade:
                     "then retry the original request."
                 ),
             }
-        if not base:
-            raise FacadeError(
-                "Browser authorization needs the server's public URL, "
-                "which is not configured."
-            )
-        region = "en"
-        try:
-            region = decrypt_creds(self.settings, conn).get("region") or region
-        except Exception:
-            pass
-        redirect_uri = f"{base}/api/connections/coros/oauth/callback"
-        url, expires_at = await start_coros_oauth(
-            self.session, self.settings, self.user, region, redirect_uri
-        )
         return {
-            "authorizationUrl": url,
-            "url": url,
-            "expiresAt": expires_at.isoformat(),
+            "authorizationUrl": None,
+            "url": None,
+            "expiresAt": None,
             "instructions": (
-                "Open authorizationUrl, sign in to your fitness account and "
-                "allow access. After approval completes, retry the original "
-                "request."
+                "COROS accounts connect with email and password: open "
+                "the web app Accounts page, connect COROS, and retry "
+                "the original request."
             ),
         }
 
@@ -548,7 +503,6 @@ class FitnessFacade:
                 "delete": supported,
             },
             "schedule": {"list": any(n in ("coros", "garmin") for n in provider_names)},
-            "browserAuthorization": any(n == "coros" for n in provider_names),
         }
 
     def _capabilities(self, provider_name: str | None) -> dict[str, Any]:
@@ -827,11 +781,7 @@ class FitnessFacade:
         provider: str | None = None,
     ) -> dict[str, Any]:
         provider_name = self._selected_write_provider(provider)
-        if (
-            provider_name == "coros"
-            and workout.sport in COROS_SPORT_CODES
-            and self._coros_has_password()
-        ):
+        if provider_name == "coros" and workout.sport in COROS_SPORT_CODES:
             if date:
                 created = await self._create_coros_rest_scheduled(workout, date)
                 return {
@@ -877,11 +827,7 @@ class FitnessFacade:
         provider_name, native_id, _sport = await self._resolve_workout_pair(opaque_id, provider)
         if provider_name == "coros" and native_id in self._tombstone_ids("coros"):
             raise FacadeNotFound("Workout not found.")
-        if (
-            provider_name == "coros"
-            and workout.sport in COROS_SPORT_CODES
-            and self._coros_has_password()
-        ):
+        if provider_name == "coros" and workout.sport in COROS_SPORT_CODES:
             # No REST update endpoint: delete + recreate (new program
             # id; the returned opaque id must be used from now on).
             async def _replace(p: Any) -> str:
@@ -908,7 +854,7 @@ class FitnessFacade:
         provider_name, native_id, _sport = await self._resolve_workout_pair(opaque_id, provider)
         if provider_name == "coros" and native_id in self._tombstone_ids("coros"):
             raise FacadeNotFound("Workout not found.")
-        if provider_name == "coros" and self._coros_has_password():
+        if provider_name == "coros":
             async def _assign(p: Any) -> int:
                 program = await p.fetch_program(native_id)
                 if program is None:
@@ -1065,9 +1011,12 @@ class FitnessFacade:
     ) -> dict[str, Any]:
         """Create a custom workout directly on a calendar date."""
         provider_name = self._selected_write_provider(provider)
-        if provider_name == "coros" and workout.sport in COROS_SPORT_CODES and (
-            workout.sport == "strength" or self._coros_has_password()
-        ):
+        if provider_name == "coros":
+            if workout.sport not in COROS_SPORT_CODES:
+                raise FacadeError(
+                    f"COROS does not support {workout.sport} workouts "
+                    f"(supported: {', '.join(sorted(COROS_SPORT_CODES))})."
+                )
             return await self._create_coros_rest_scheduled(workout, date)
         try:
             native = translate_create(provider_name, workout)
@@ -1156,7 +1105,7 @@ class FitnessFacade:
 
         Creates the program, then assigns it to the calendar date.
         Requires email/password (REST) credentials; any existing MCP
-        browser authorization is untouched. Trail (sport 5) reuses
+        Trail (sport 5) reuses
         the running catalogue blocks; swimming uses the pool-swim
         catalogue — neither is expressible via the MCP course schema.
         """
@@ -1194,33 +1143,21 @@ class FitnessFacade:
             if not id_in_plan.isdigit():
                 raise FacadeNotFound("Scheduled workout not found.")
             canonical = None
-            if self._coros_has_rest_creds():
-                # REST entries carry full exercises for every sport
-                # (including MCP-created runs, which COROS stores as
-                # REST blocks). Fall back to MCP detail when REST has
-                # no entry or is unavailable.
-                try:
-                    sched = await self._execute(
-                        provider_name,
-                        lambda p: p.get_training_schedule(
-                            refs["date"], refs["date"]
-                        ),
-                    )
-                    entry = _find_rest_entry(sched, id_in_plan)
-                    if entry is not None:
-                        if int(entry.get("sportType") or 0) == 4:
-                            canonical = coros_rest_to_canonical(entry)
-                        else:
-                            canonical = coros_rest_endurance_to_canonical(entry)
-                except Exception:
-                    canonical = None
-            if canonical is None:
-                result = await self._execute(
+            try:
+                sched = await self._execute(
                     provider_name,
-                    lambda p: p.get_scheduled_workout(refs["date"], id_in_plan),
+                    lambda p: p.get_training_schedule(refs["date"], refs["date"]),
                 )
-                course = _find_course(result) or {}
-                canonical = coros_to_canonical(course)
+                entry = _find_rest_entry(sched, id_in_plan)
+                if entry is not None:
+                    if int(entry.get("sportType") or 0) == 4:
+                        canonical = coros_rest_to_canonical(entry)
+                    else:
+                        canonical = coros_rest_endurance_to_canonical(entry)
+            except Exception:
+                canonical = None
+            if canonical is None:
+                raise FacadeNotFound("Scheduled workout not found.")
             if str(canonical.get("name") or "").startswith(
                 (DELETED_MARKER, SCHEDULED_DELETED_PREFIX)
             ):
@@ -1266,11 +1203,7 @@ class FitnessFacade:
         provider_name, native_id, refs = await self._resolve_scheduled(opaque_id, provider)
         if native_id in self._tombstone_ids(provider_name):
             raise FacadeNotFound("Scheduled workout not found.")
-        if (
-            provider_name == "coros"
-            and workout.sport in COROS_SPORT_CODES
-            and self._coros_has_password()
-        ):
+        if provider_name == "coros" and workout.sport in COROS_SPORT_CODES:
             # REST replace: remove the calendar entry, then create
             # the new workout on the same date (new scheduled id).
             id_in_plan = str(refs.get("id_in_plan") or "")
@@ -1412,8 +1345,8 @@ class FitnessFacade:
         if provider_name == "garmin":
             await self._execute(provider_name, lambda p: p.delete_workout(native_id))
             return {"id": opaque_id, "deleted": True}
-        # COROS via REST: hard delete when REST credentials exist;
-        # fall back to rename + tombstone for MCP-only connections.
+        # COROS via REST hard delete; tombstone is the last-resort
+        # hide if the upstream delete fails.
         if native_id in self._tombstone_ids("coros"):
             return {"id": opaque_id, "deleted": True}
         if self._coros_has_rest_creds():
@@ -1424,29 +1357,5 @@ class FitnessFacade:
                 return {"id": opaque_id, "deleted": True}
             except Exception:
                 pass
-        original_name: str | None = None
-        try:
-            detail = await self._execute("coros", lambda p: p.get_workout(native_id))
-        except Exception:
-            detail = None
-        course = _find_course(detail) if detail is not None else None
-        if course:
-            found = _find_name_field(course)
-            if found:
-                key, original_name = found
-                renamed = copy.deepcopy(course)
-                renamed[key] = DELETED_MARKER + (original_name or "")
-                try:
-                    await self._execute("coros", lambda p: p.update_workout(native_id, renamed))
-                except Exception:
-                    pass  # tombstone below still hides it in unified views
-        self.session.add(
-            WorkoutTombstone(
-                user_id=self.user.id,
-                provider="coros",
-                workout_id=native_id,
-                original_name=original_name,
-            )
-        )
-        self.session.commit()
+        self._add_tombstone("coros", native_id, None)
         return {"id": opaque_id, "deleted": True}

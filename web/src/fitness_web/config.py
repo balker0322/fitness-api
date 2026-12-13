@@ -16,7 +16,7 @@ class WebSettings:
     # Passed through to the library providers ("auto" | "1" | "0").
     provider_mock_mode: str = "auto"
     # Public origin of this app (e.g. https://fitness.example.com), used to
-    # build the COROS OAuth redirect URI and MCP authorization links.
+    # build the public dashboard URL shown in sign-in guidance.
     # Empty = derive from the incoming request.
     public_base_url: str = ""
 

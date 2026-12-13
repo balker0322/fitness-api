@@ -17,9 +17,10 @@ import fitness_web.providers as providers_module
 from fitness_web.app import create_app
 from fitness_web.canonical import (
     WorkoutInput,
-    canonical_to_coros,
     canonical_to_coros_rest,
     canonical_to_garmin,
+    canonical_to_coros_rest_endurance,
+    coros_rest_endurance_to_canonical,
     coros_rest_to_canonical,
     coros_to_canonical,
     garmin_to_canonical,
@@ -53,7 +54,35 @@ class FakeCorosProvider:
         self.updated = None
         self.auth_error = False
         self.rest_programs: dict[str, dict] = {}
-        self.rest_schedule: list[tuple[str, dict]] = []
+        # One seeded REST schedule entry (the "Tempo Run" other
+        # tests list/read): get_scheduled_workout is REST-only now.
+        self.rest_schedule: list[tuple[str, dict]] = [
+            (
+                "20261220",
+                {
+                    "idInPlan": 7,
+                    "name": "Tempo Run",
+                    "sportType": 1,
+                    "desc": "",
+                    "exercises": [
+                        {
+                            "originId": "602",
+                            "overview": "sid_run_training",
+                            "exerciseType": 2,
+                            "targetType": 2,
+                            "targetValue": 600,
+                            "intensityType": 0,
+                            "intensityValue": 0,
+                            "intensityValueExtend": 0,
+                            "sets": 1,
+                            "restType": 3,
+                            "restValue": 0,
+                            "sortNo": 16777216,
+                        }
+                    ],
+                },
+            )
+        ]
         self._rest_next_program = 1000
         self._rest_next_plan = 0
 
@@ -130,15 +159,7 @@ class FakeCorosProvider:
         return {}
 
     async def get_schedule(self, start_date, end_date, **kwargs):
-        entries = [
-            {
-                "happenDay": "20261220",
-                "date": "2026-12-20",
-                "workoutName": "Tempo Run",
-                "planId": "plan1",
-                "idInPlan": "7",
-            }
-        ]
+        entries = []
         for day, prog in self.rest_schedule:
             iso = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
             entries.append(
@@ -541,7 +562,7 @@ def test_mcp_bad_token_rejected(client):
     assert res.status_code == 401
 
 
-def test_coros_scheduled_workout_read_update_delete_via_mcp(client):
+def test_coros_scheduled_workout_read_update_delete_via_rest(client):
     register(client)
     connect(client, "coros")
     token = mcp_token(client)
@@ -551,20 +572,26 @@ def test_coros_scheduled_workout_read_update_delete_via_mcp(client):
         {"steps": [{"kind": "duration", "duration_seconds": 900, "intensity": "active"}]}
     ]
 
+    created = mcp_tool(
+        client, token, "coros_create_scheduled_workout",
+        {"name": "Tempo Run", "sport": "running", "date": "2026-12-20", "segments": segments},
+    )
+    scheduled_id = created["id"]
+    assert fake.created_course is None  # REST path, not the MCP course API
+
     listed = mcp_tool(
         client, token, "list_schedule",
         {"start_date": "2026-12-14", "end_date": "2026-12-27"},
     )
-    assert listed["count"] == 1
-    scheduled_id = listed["schedule"][0]["id"]
-    assert listed["schedule"][0]["title"] == "Tempo Run"
+    mine = [e for e in listed["schedule"] if e["id"] == scheduled_id]
+    assert len(mine) == 1 and mine[0]["title"] == "Tempo Run"
 
     read = mcp_tool(
         client, token, "get_scheduled_workout",
         {"scheduled_workout_id": scheduled_id},
     )
     assert read["date"] == "2026-12-20"
-    assert read["workout"]["name"] == "Easy Run"
+    assert read["workout"]["name"] == "Tempo Run"
     assert read["workout"]["sport"] == "running"
 
     updated = mcp_tool(
@@ -577,10 +604,8 @@ def test_coros_scheduled_workout_read_update_delete_via_mcp(client):
         },
     )
     assert updated["date"] == "2026-12-20"
-    assert fake.scheduled_updated is not None
-    assert fake.scheduled_updated[0] == "2026-12-20"
-    assert fake.scheduled_updated[1] == "7"
-    assert fake.scheduled_updated[2]["courseName"] == "Tempo Updated"
+    assert fake.scheduled_updated is None  # REST replace, not MCP update
+    assert any(p.get("name") == "Tempo Updated" for _, p in fake.rest_schedule)
 
     result = mcp_tool(
         client, token, "delete_scheduled_workout",
@@ -588,14 +613,12 @@ def test_coros_scheduled_workout_read_update_delete_via_mcp(client):
     )
     assert result["deleted"] is True
     assert fake.deleted_hard is False
-    # COROS occurrences are renamed upstream with a DELETED prefix.
-    assert fake.scheduled_updated[2]["courseName"] == "DELETED: Tempo Updated"
 
     listed_after = mcp_tool(
         client, token, "list_schedule",
         {"start_date": "2026-12-14", "end_date": "2026-12-27"},
     )
-    assert listed_after["count"] == 0
+    assert all(e["id"] != scheduled_id for e in listed_after["schedule"])
 
     body = mcp_call(
         client, token, "tools/call",
@@ -729,16 +752,21 @@ def test_canonical_translators():
     assert len(garmin["workoutSegments"]) == 1
     assert garmin["workoutSegments"][0]["workoutSteps"][1]["type"] == "RepeatGroupDTO"
 
-    coros = canonical_to_coros(w)
-    # COROS MCP course schema: courseName/courseDescription, single-target
-    # sections, repeats expanded (warmup + 4x(interval + recovery) = 9).
-    assert coros["courseName"] == "Mix"
-    assert coros["courseDescription"] == "Mix"
+    import asyncio as _asyncio
+
+    catalogue = _asyncio.run(FAKES["coros"].list_exercise_catalogue(1))
+    coros = canonical_to_coros_rest_endurance(w, catalogue)
+    # COROS REST program: catalogue blocks, repeats expanded
+    # (warmup + 4x(interval + recovery) = 9), metres stored x100.
+    assert coros["name"] == "Mix"
     assert coros["sportType"] == 1
-    assert coros["sections"][0] == {"sectionType": 1, "targetType": 2, "targetValue": 300}
-    assert len(coros["sections"]) == 9
-    assert coros["sections"][1] == {"sectionType": 2, "targetType": 1, "targetValue": 400}
-    assert coros["sections"][2] == {"sectionType": 3, "targetType": 2, "targetValue": 60}
+    assert coros["exercises"][0]["overview"] == "sid_run_warm_up_dist"
+    assert coros["exercises"][0]["targetType"] == 2 and coros["exercises"][0]["targetValue"] == 300
+    assert len(coros["exercises"]) == 9
+    assert coros["exercises"][1]["overview"] == "sid_run_training"
+    assert coros["exercises"][1]["targetType"] == 5 and coros["exercises"][1]["targetValue"] == 40000
+    assert coros["exercises"][2]["overview"] == "sid_run_rest_time"
+    assert coros["exercises"][2]["targetValue"] == 60
 
     # MCP course JSON (as stored by COROS) reads back to canonical steps.
     back = coros_to_canonical(
@@ -760,151 +788,16 @@ def test_canonical_translators():
     assert back["segments"][1]["steps"] == [{"kind": "lap", "intensity": "cooldown"}]
 
 
-# -- COROS OAuth browser flow ------------------------------------------------------
-
-
-def _fake_oauth(monkeypatch, captured):
-    async def fake_register(issuer, redirect_uri):
-        captured["issuer"] = issuer
-        captured["redirect_uri"] = redirect_uri
-        return "client-123", None
-
-    async def fake_exchange(issuer, *, code, redirect_uri, client_id, client_secret, code_verifier):
-        captured.update(
-            code=code, verifier=code_verifier, client_id=client_id, redirect_uri=redirect_uri
-        )
-        return {
-            "access_token": "mcp-access",
-            "refresh_token": "mcp-refresh",
-            "expires_in": 3600,
-        }
-
-    monkeypatch.setattr(providers_module, "register_coros_oauth_client", fake_register)
-    monkeypatch.setattr(providers_module, "exchange_coros_oauth_code", fake_exchange)
-
-
-def _oauth_connect(client):
-    res = client.post("/api/connections/coros/oauth/start", json={"region": "en"})
-    assert res.status_code == 200, res.text
-    url = res.json()["authorizationUrl"]
-    qs = parse_qs(urlparse(url).query)
-    cb = client.get(
-        "/api/connections/coros/oauth/callback",
-        params={"code": "code42", "state": qs["state"][0]},
-    )
-    assert cb.status_code == 200, cb.text
-    return url, qs
-
-
-def test_coros_oauth_start_and_callback(client, monkeypatch):
-    captured: dict = {}
-    _fake_oauth(monkeypatch, captured)
-    assert client.post("/api/connections/coros/oauth/start", json={}).status_code == 401
-
-    register(client)
-    # Browser authorization requires an email/password connection first.
-    blocked = client.post("/api/connections/coros/oauth/start", json={"region": "en"})
-    assert blocked.status_code == 400, blocked.text
-    connect(client, "coros")  # fake connect stores an access token
-    url, qs = _oauth_connect(client)
-
-    assert url.startswith("https://mcpus.coros.com/oauth2/authorize?")
-    assert captured["issuer"] == "https://mcpus.coros.com"
-    assert captured["redirect_uri"].endswith("/api/connections/coros/oauth/callback")
-    assert qs["client_id"] == ["client-123"]
-    assert qs["code_challenge_method"] == ["S256"]
-    # PKCE: the verifier used at exchange matches the challenge in the link.
-    challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(captured["verifier"].encode()).digest())
-        .decode()
-        .rstrip("=")
-    )
-    assert challenge == qs["code_challenge"][0]
-    assert captured["code"] == "code42"
-
-    me = client.get("/api/me").json()
-    conn = [c for c in me["connections"] if c["provider"] == "coros"][0]
-    assert conn["mcpAuthorized"] is True
-    assert conn["mcpExpiresAt"]
-
-    replay = client.get(
-        "/api/connections/coros/oauth/callback",
-        params={"code": "code42", "state": qs["state"][0]},
-    )
-    assert replay.status_code == 400
-
-
-def test_coros_mcp_token_refresh_on_use(client, monkeypatch):
-    captured: dict = {}
-    _fake_oauth(monkeypatch, captured)
-
-    async def fake_refresh(web, creds):
-        out = dict(creds)
-        out["mcp_access_token"] = "mcp-access-2"
-        out["mcp_expires_at"] = 9999999999
-        return out
-
-    monkeypatch.setattr(providers_module, "refresh_coros_mcp_token", fake_refresh)
-    seen: dict = {}
-
-    def capturing_build(web, provider_name, creds):
-        seen["creds"] = dict(creds)
-        return FAKES[provider_name]
-
-    monkeypatch.setattr(facade_module, "build_provider", capturing_build)
-
-    register(client)
-    connect(client, "coros")
-    _oauth_connect(client)
-
-    # Force the stored MCP access token to look expired.
-    from fitness_web.providers import decrypt_creds, get_connection
-    from fitness_web.security import encrypt_json
-
-    session = client.app.state.session_factory()
-    settings = client.app.state.settings
-    me = client.get("/api/me").json()
-    conn = get_connection(session, me["id"], "coros")
-    creds = decrypt_creds(settings, conn)
-    creds["mcp_expires_at"] = 1
-    conn.credentials_encrypted = encrypt_json(settings, creds)
-    session.commit()
-    session.close()
-
-    token = mcp_token(client)
-    mcp_initialize(client, token)
-    listed = mcp_tool(client, token, "list_activities")
-    assert listed["count"] == 1
-    assert seen["creds"]["mcp_access_token"] == "mcp-access-2"
-
-    caps = mcp_tool(client, token, "get_capabilities")
-    assert caps["connected"] is True
-    assert caps["authorization"] == "ok"
-    assert caps["capabilities"]["workouts"]["create"] is True
-    assert caps["capabilities"]["browserAuthorization"] is True
-    # Provider identity never leaks to MCP clients.
-    assert "coros" not in str(caps).lower()
-
-
-def test_mcp_connect_account_returns_link(client, monkeypatch):
-    async def fake_start(session, web, user, region, redirect_uri):
-        assert redirect_uri.endswith("/api/connections/coros/oauth/callback")
-        return (
-            "https://mcpus.coros.com/oauth2/authorize?state=x",
-            datetime.now(timezone.utc) + timedelta(minutes=10),
-        )
-
-    monkeypatch.setattr(facade_module, "start_coros_oauth", fake_start)
+def test_mcp_connect_account_returns_guidance(client):
     register(client)
     connect(client, "coros")
     token = mcp_token(client)
     mcp_initialize(client, token)
     out = mcp_tool(client, token, "connect_account", {})
-    assert out["authorizationUrl"].startswith("https://mcpus.coros.com/oauth2/authorize")
-    # Parameterless and provider-neutral (the sign-in URL itself is the
-    # provider's own page; everything around it stays generic).
+    # No browser OAuth anymore: COROS connects with email/password.
+    assert out["authorizationUrl"] is None
+    assert "email" in out["instructions"]
     assert "provider" not in out
-    assert "fitness account" in out["instructions"]
 
 
 def test_mcp_capabilities_garmin_and_connect_guidance(client):
@@ -917,7 +810,6 @@ def test_mcp_capabilities_garmin_and_connect_guidance(client):
     assert caps["connected"] is True
     assert caps["authorization"] == "ok"
     assert caps["capabilities"]["workouts"]["create"] is True
-    assert caps["capabilities"]["browserAuthorization"] is False
     assert "garmin" not in str(caps).lower()
 
     # No browser authorization for this account type: generic
@@ -1023,7 +915,7 @@ def test_schedule_completion_status_coros_title_match(client):
         {
             "labelId": "act-done-2",
             "sportType": 100,
-            "name": "Easy Run",
+            "name": "Tempo Run",
             "startTimeLocal": "2026-12-20 08:00:00",
         }
     ]
@@ -1118,16 +1010,21 @@ def _pace_workout() -> WorkoutInput:
     )
 
 
-def test_canonical_pace_targets_coros_roundtrip_codes():
-    course = canonical_to_coros(_pace_workout())
-    interval = course["sections"][1]
-    assert interval["intensityType"] == 2
-    assert interval["intensityValueStart"] == 270
-    assert interval["intensityValueEnd"] == 300
-    # Repeat expansion carries the pace target to every interval.
-    assert course["sections"][3]["intensityValueStart"] == 270
+def test_canonical_pace_targets_coros_rest_roundtrip():
+    import asyncio as _asyncio
 
-    back = coros_to_canonical(course)
+    catalogue = _asyncio.run(FAKES["coros"].list_exercise_catalogue(1))
+    payload = canonical_to_coros_rest_endurance(_pace_workout(), catalogue)
+    interval = payload["exercises"][1]
+    # REST pace intensity: milliseconds per km x1000, min in
+    # intensityValue, max in intensityValueExtend.
+    assert interval["intensityType"] == 3
+    assert interval["intensityValue"] == 270000
+    assert interval["intensityValueExtend"] == 300000
+    # Repeat expansion carries the pace target to every interval.
+    assert payload["exercises"][3]["intensityValue"] == 270000
+
+    back = coros_rest_endurance_to_canonical(payload)
     steps = [s for seg in back["segments"] for s in seg["steps"]]
     paced = [s for s in steps if s.get("pace_min_seconds_per_km") is not None]
     assert paced
@@ -1249,10 +1146,12 @@ def test_mcp_coros_scheduled_create_with_pace_target(client):
         },
     )
     assert result["workout"]["name"] == "Pace Intervals"
-    sections = FAKES["coros"].created_course["sections"]
-    assert sections[1]["intensityType"] == 2
-    assert sections[1]["intensityValueStart"] == 270
-    assert sections[1]["intensityValueEnd"] == 300
+    fake = FAKES["coros"]
+    assert fake.created_course is None  # REST scheduled create
+    prog = fake.rest_schedule[-1][1]
+    ex = prog["exercises"][1]
+    assert ex["intensityType"] == 3
+    assert ex["intensityValue"] == 270000 and ex["intensityValueExtend"] == 300000
 
 
 def test_canonical_single_pace_expands_to_range():
@@ -1277,9 +1176,12 @@ def test_canonical_single_pace_expands_to_range():
     assert step.pace_max_seconds_per_km == 345
 
     # The expanded range reaches both providers unchanged.
-    coros = canonical_to_coros(w)
-    assert coros["sections"][0]["intensityValueStart"] == 315
-    assert coros["sections"][0]["intensityValueEnd"] == 345
+    import asyncio as _asyncio
+
+    catalogue = _asyncio.run(FAKES["coros"].list_exercise_catalogue(1))
+    coros = canonical_to_coros_rest_endurance(w, catalogue)
+    assert coros["exercises"][0]["intensityValue"] == 315000
+    assert coros["exercises"][0]["intensityValueExtend"] == 345000
 
     with pytest.raises(Exception):
         WorkoutInput(
@@ -1371,9 +1273,9 @@ def test_canonical_strength_validation():
             sport="running",
             segments=[{"steps": [{"kind": "reps", "reps": 10, "movement": "Squat"}]}],
         )
-    # COROS strength creation is not supported yet (schema probe pending).
-    with pytest.raises(Exception):
-        canonical_to_coros(_strength_workout())
+    # COROS strength builds via Training Hub REST catalogue blocks.
+    payload = canonical_to_coros_rest(_strength_workout(), _FAKE_CATALOGUE)
+    assert payload["sportType"] == 4
 
 
 def test_coros_auth_error_is_translated(client):
@@ -1390,12 +1292,9 @@ def test_coros_auth_error_is_translated(client):
     assert "settings.mcp_access_token" not in text
 
 
-def test_coros_oauth_addon_serves_workouts_and_activities(client, monkeypatch):
-    captured: dict = {}
-    _fake_oauth(monkeypatch, captured)
+def test_coros_connection_serves_workouts_and_activities(client):
     register(client)
-    connect(client, "coros")  # email/password (REST) connection first
-    _oauth_connect(client)  # then browser authorization as an add-on
+    connect(client, "coros")  # email/password REST connection
 
     token = mcp_token(client)
     mcp_initialize(client, token)
@@ -1403,7 +1302,7 @@ def test_coros_oauth_addon_serves_workouts_and_activities(client, monkeypatch):
     assert listed["count"] == 1
     assert listed["schedule"][0]["title"] == "Tempo Run"
 
-    # Activities/profile route through official MCP tools in the library.
+    # Activities/profile route through Training Hub REST in the library.
     activities = mcp_tool(client, token, "list_activities")
     assert activities["count"] == 1
     assert activities["activities"][0]["sport"] == "running"
@@ -1427,7 +1326,6 @@ def test_mcp_multi_provider_aggregation(client):
     assert caps["accounts"] == 2
     assert caps["authorization"] == "ok"
     assert caps["capabilities"]["schedule"]["list"] is True
-    assert caps["capabilities"]["browserAuthorization"] is True
     assert "coros" not in str(caps).lower()
     assert "garmin" not in str(caps).lower()
 
@@ -1477,7 +1375,8 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
     assert created_coros["provider"] == "coros"
     assert created_coros["id"]
     assert created_coros["date"] == "2026-12-21"
-    assert coros.created_course["courseName"] == "COROS Targeted"
+    assert coros.created_course is None  # REST create, no MCP course
+    assert any(p.get("name") == "COROS Targeted" for p in coros.rest_programs.values())
     assert garmin.created is None
     coros_workouts_after_create = len(coros.workouts)
 
@@ -1516,7 +1415,8 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
     assert "provider" not in default_created
     assert default_created["id"]
     # First connection remains the default: only COROS was written.
-    assert coros.created_course["courseName"] == "Default Targeted"
+    assert coros.created_course is None
+    assert any(p.get("name") == "Default Targeted" for p in coros.rest_programs.values())
     assert garmin.created is garmin_created_before
 
     listed = mcp_tool(client, token, "list_schedule", {})
@@ -1597,8 +1497,11 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
         },
     )
     assert updated_coros["provider"] == "coros"
-    assert coros.scheduled_updated[0] == "2026-12-20"
-    assert coros.scheduled_updated[1] == "7"
+    # REST replace of the seeded 2026-12-20 entry (idInPlan 7), no MCP call.
+    assert coros.scheduled_updated is None
+    seeded = [pr for day, pr in coros.rest_schedule if day == "20261220"]
+    assert seeded and seeded[0].get("name") == "Easy Run Updated"
+    assert str(seeded[0].get("idInPlan")).isdigit()  # replaced entry, fresh idInPlan
 
     deleted_garmin = mcp_tool(
         client, token, "delete_scheduled_workout",
@@ -1609,15 +1512,19 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
     assert garmin.unscheduled == "9001"
     assert garmin.deleted is False
 
+    # REST update returned a new opaque id (delete+recreate upstream).
     deleted_coros = mcp_tool(
         client, token, "delete_scheduled_workout",
-        {"scheduled_workout_id": coros_id, "provider": "coros"},
+        {"scheduled_workout_id": updated_coros["id"], "provider": "coros"},
     )
     assert deleted_coros["provider"] == "coros"
     assert deleted_coros["deleted"] is True
     assert coros.deleted_hard is False
     remaining = mcp_tool(client, token, "list_schedule", {})
-    assert {s["title"] for s in remaining["schedule"]} == set()
+    assert {s["title"] for s in remaining["schedule"]} == {
+        "COROS Targeted",
+        "Default Targeted",
+    }
 
 
 def test_mcp_dedicated_garmin_write_requires_garmin_connection(client):
@@ -1996,8 +1903,9 @@ def test_facade_coros_rest_scheduled_create_and_get(client):
     coros = FAKES["coros"]
     assert created["date"] == "2026-12-24"
     assert coros.created_course is None  # MCP path not used
-    assert len(coros.rest_schedule) == 1
-    prog = coros.rest_schedule[0][1]
+    created_entries = [pr for _, pr in coros.rest_schedule if pr.get("name") == "REST Pace Run"]
+    assert len(created_entries) == 1
+    prog = created_entries[0]
     assert prog["sportType"] == 1
     assert prog["exercises"][1]["intensityType"] == 3
     assert fetched["workout"]["name"] == "REST Pace Run"
@@ -2068,5 +1976,5 @@ def test_facade_coros_rest_template_crud_and_scheduled_update(client):
     # Old template program was hard-deleted by REST update; new one by
     # the final delete. Schedule entry (v1 replacement) remains.
     assert len(coros.rest_programs) == 1
-    assert len(coros.rest_schedule) == 1
+    assert [pr.get("name") for _, pr in coros.rest_schedule if pr.get("name") != "Tempo Run"] == ["Template Run"]
     session.close()
