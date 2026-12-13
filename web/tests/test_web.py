@@ -55,7 +55,7 @@ class FakeCorosProvider:
         self.rest_programs: dict[str, dict] = {}
         self.rest_schedule: list[tuple[str, dict]] = []
         self._rest_next_program = 1000
-        self._rest_next_plan = 100
+        self._rest_next_plan = 0
 
     async def startup(self):
         return None
@@ -78,6 +78,10 @@ class FakeCorosProvider:
                 "COROS MCP rejected the request (401): set "
                 "COROS_MCP_ACCESS_TOKEN (settings.mcp_access_token)."
             )
+        rest_items = [
+            {"workoutId": pid, "name": prog.get("name"), "sportType": prog.get("sportType")}
+            for pid, prog in self.rest_programs.items()
+        ]
         return {
             "workouts": [
                 {
@@ -87,10 +91,17 @@ class FakeCorosProvider:
                 }
                 for wid, w in self.workouts.items()
             ]
+            + rest_items
         }
 
     async def get_workout(self, workout_id):
+        if str(workout_id) in self.rest_programs:
+            return {"course": dict(self.rest_programs[str(workout_id)]), "source": "rest"}
         return {"course": self.workouts[workout_id]}
+
+    async def delete_program(self, program_id):
+        self.rest_programs.pop(str(program_id), None)
+        self.workouts.pop(str(program_id), None)
 
     async def create_workout(self, course, date=None):
         self.created_course = course
@@ -119,17 +130,29 @@ class FakeCorosProvider:
         return {}
 
     async def get_schedule(self, start_date, end_date, **kwargs):
-        return {
-            "scheduleList": [
+        entries = [
+            {
+                "happenDay": "20261220",
+                "date": "2026-12-20",
+                "workoutName": "Tempo Run",
+                "planId": "plan1",
+                "idInPlan": "7",
+            }
+        ]
+        for day, prog in self.rest_schedule:
+            iso = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+            entries.append(
                 {
-                    "happenDay": "20261220",
-                    "date": "2026-12-20",
-                    "workoutName": "Tempo Run",
-                    "planId": "plan1",
-                    "idInPlan": "7",
+                    "happenDay": day,
+                    "date": iso,
+                    "workoutName": prog.get("name"),
+                    "name": prog.get("name"),
+                    "sportType": prog.get("sportType"),
+                    "planId": prog.get("planId"),
+                    "idInPlan": str(prog.get("idInPlan")),
                 }
-            ]
-        }
+            )
+        return {"scheduleList": entries}
 
     async def delete_workout(self, workout_id):  # upstream unsupported; facade must not call
         self.deleted_hard = True
@@ -197,7 +220,10 @@ class FakeCorosProvider:
             {"happenDay": day, "idInPlan": str(prog.get("idInPlan"))}
             for day, prog in self.rest_schedule
         ]
-        max_plan = max((int(prog.get("idInPlan") or 0) for _, prog in self.rest_schedule), default=0)
+        max_plan = max(
+            self._rest_next_plan,
+            max((int(prog.get("idInPlan") or 0) for _, prog in self.rest_schedule), default=0),
+        )
         return {
             "maxIdInPlan": max_plan,
             "entities": entities,
@@ -208,6 +234,10 @@ class FakeCorosProvider:
         days = {str(e.get("idInPlan")): str(e.get("happenDay")) for e in payload.get("entities") or []}
         for prog in payload.get("programs") or []:
             ip = str(prog.get("idInPlan"))
+            try:
+                self._rest_next_plan = max(self._rest_next_plan, int(ip))
+            except ValueError:
+                pass
             day = days.get(ip, "")
             self.rest_schedule = [(d, p) for d, p in self.rest_schedule if str(p.get("idInPlan")) != ip]
             self.rest_schedule.append((day, dict(prog)))
@@ -1975,4 +2005,68 @@ def test_facade_coros_rest_scheduled_create_and_get(client):
     steps = [s for seg in fetched["workout"]["segments"] for s in seg["steps"]]
     pace_steps = [s for s in steps if s.get("pace_min_seconds_per_km")]
     assert pace_steps and pace_steps[0]["pace_min_seconds_per_km"] == 285
+    session.close()
+
+
+def test_facade_coros_rest_template_crud_and_scheduled_update(client):
+    import asyncio as _asyncio
+
+    from fitness_web.canonical import WorkoutInput
+    from fitness_web.db import User
+    from fitness_web.facade import FitnessFacade
+    from fitness_web.providers import decrypt_creds, get_connection
+    from fitness_web.security import encrypt_json
+
+    register(client)
+    connect(client, "coros")
+    session = client.app.state.session_factory()
+    settings = client.app.state.settings
+    me = client.get("/api/me").json()
+    conn = get_connection(session, me["id"], "coros")
+    creds = decrypt_creds(settings, conn)
+    creds["password"] = "pw"
+    conn.credentials_encrypted = encrypt_json(settings, creds)
+    session.commit()
+    user = session.query(User).filter(User.id == me["id"]).first()
+    facade = FitnessFacade(session, settings, user)
+    coros = FAKES["coros"]
+
+    run_v1 = WorkoutInput(
+        name="Template Run",
+        sport="running",
+        segments=[{"steps": [{"kind": "duration", "duration_seconds": 600, "intensity": "active"}]}],
+    )
+    run_v2 = WorkoutInput(
+        name="Template Run v2",
+        sport="running",
+        segments=[{"steps": [{"kind": "duration", "duration_seconds": 900, "intensity": "active"}]}],
+    )
+
+    async def run():
+        created = await facade.create_workout(run_v1, provider="coros")
+        assert coros.created_course is None  # REST, not MCP
+        got = await facade.get_workout(created["id"])
+        assert got["workout"]["name"] == "Template Run"
+        updated = await facade.update_workout(created["id"], run_v2, provider="coros")
+        assert updated["id"] != created["id"]  # delete+create => new id
+        got2 = await facade.get_workout(updated["id"])
+        assert got2["workout"]["name"] == "Template Run v2"
+        sched = await facade.schedule_workout(updated["id"], "2026-12-25", provider="coros")
+        assert sched["scheduledDate"] == "2026-12-25"
+        # Scheduled entry id comes from the schedule listing.
+        listing = await facade.list_schedule("2026-12-25", "2026-12-25")
+        entry = next(e for e in listing["schedule"] if e["title"] == "Template Run v2")
+        replaced = await facade.update_scheduled_workout(entry["id"], run_v1, provider="coros")
+        assert replaced["date"] == "2026-12-25"
+        got3 = await facade.get_scheduled_workout(replaced["id"], provider="coros")
+        assert got3["workout"]["name"] == "Template Run"
+        deleted = await facade.delete_workout(updated["id"], provider="coros")
+        assert deleted["deleted"] is True
+        return created, updated
+
+    created, updated = _asyncio.run(run())
+    # Old template program was hard-deleted by REST update; new one by
+    # the final delete. Schedule entry (v1 replacement) remains.
+    assert len(coros.rest_programs) == 1
+    assert len(coros.rest_schedule) == 1
     session.close()

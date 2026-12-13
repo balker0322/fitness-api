@@ -807,7 +807,15 @@ class FitnessFacade:
             canonical = garmin_to_canonical(result if isinstance(result, dict) else {})
         else:
             course = _find_course(result) or {}
-            canonical = coros_to_canonical(course)
+            if isinstance(course.get("exercises"), list):
+                # REST program (template library); MCP course detail
+                # carries sections instead of exercises.
+                if int(course.get("sportType") or 0) == 4:
+                    canonical = coros_rest_to_canonical(course)
+                else:
+                    canonical = coros_rest_endurance_to_canonical(course)
+            else:
+                canonical = coros_to_canonical(course)
             if str(canonical.get("name") or "").startswith(DELETED_MARKER):
                 raise FacadeNotFound("Workout not found.")
         return {"id": opaque_id, "workout": canonical}
@@ -819,6 +827,30 @@ class FitnessFacade:
         provider: str | None = None,
     ) -> dict[str, Any]:
         provider_name = self._selected_write_provider(provider)
+        if (
+            provider_name == "coros"
+            and workout.sport in COROS_SPORT_CODES
+            and self._coros_has_password()
+        ):
+            if date:
+                created = await self._create_coros_rest_scheduled(workout, date)
+                return {
+                    "id": created["id"],
+                    "workout": workout.model_dump(),
+                    "scheduledDate": date,
+                }
+
+            async def _add(p: Any) -> str:
+                payload = await self._build_coros_rest_payload(p, workout)
+                return str(await p.add_program(payload))
+
+            created_id = await self._execute("coros", _add)
+            self._clear_tombstone(provider_name, created_id)
+            return {
+                "id": self._opaque(provider_name, created_id),
+                "workout": workout.model_dump(),
+                "scheduledDate": None,
+            }
         try:
             native = translate_create(provider_name, workout)
         except ValueError as exc:
@@ -845,6 +877,21 @@ class FitnessFacade:
         provider_name, native_id, _sport = await self._resolve_workout_pair(opaque_id, provider)
         if provider_name == "coros" and native_id in self._tombstone_ids("coros"):
             raise FacadeNotFound("Workout not found.")
+        if (
+            provider_name == "coros"
+            and workout.sport in COROS_SPORT_CODES
+            and self._coros_has_password()
+        ):
+            # No REST update endpoint: delete + recreate (new program
+            # id; the returned opaque id must be used from now on).
+            async def _replace(p: Any) -> str:
+                payload = await self._build_coros_rest_payload(p, workout)
+                await p.delete_program(native_id)
+                return str(await p.add_program(payload))
+
+            new_id = await self._execute("coros", _replace)
+            self._clear_tombstone(provider_name, new_id)
+            return {"id": self._opaque(provider_name, new_id), "workout": workout.model_dump()}
         try:
             native = translate_create(provider_name, workout)
         except ValueError as exc:
@@ -861,6 +908,15 @@ class FitnessFacade:
         provider_name, native_id, _sport = await self._resolve_workout_pair(opaque_id, provider)
         if provider_name == "coros" and native_id in self._tombstone_ids("coros"):
             raise FacadeNotFound("Workout not found.")
+        if provider_name == "coros" and self._coros_has_password():
+            async def _assign(p: Any) -> int:
+                program = await p.fetch_program(native_id)
+                if program is None:
+                    raise FacadeNotFound("Workout not found.")
+                return await self._assign_coros_rest_program(p, program, date)
+
+            await self._execute("coros", _assign)
+            return {"id": opaque_id, "scheduledDate": date}
         native_date = date.replace("-", "") if provider_name == "coros" else date
         await self._execute(
             provider_name, lambda p: p.schedule_workout(native_id, native_date)
@@ -1047,6 +1103,52 @@ class FitnessFacade:
             "workout": workout.model_dump(),
         }
 
+    async def _build_coros_rest_payload(
+        self, p: Any, workout: WorkoutInput
+    ) -> dict[str, Any]:
+        """Build a Training Hub REST program payload for one workout."""
+        if not getattr(p, "logged_in", False):
+            _settings = getattr(p, "settings", None)
+            if getattr(_settings, "email", None) and getattr(_settings, "password", None):
+                await p.login(_settings.email, _settings.password, _settings.region)
+        sport_code = COROS_SPORT_CODES[workout.sport]
+        catalogue_code = 1 if sport_code == 5 else sport_code
+        catalogue = await p.list_exercise_catalogue(catalogue_code)
+        try:
+            if workout.sport == "strength":
+                return canonical_to_coros_rest(workout, catalogue)
+            return canonical_to_coros_rest_endurance(workout, catalogue)
+        except ValueError as exc:
+            raise FacadeError(str(exc)) from exc
+
+    async def _assign_coros_rest_program(
+        self, p: Any, program: dict[str, Any], date: str
+    ) -> int:
+        """Assign an existing REST program to a calendar date."""
+        compact = date.replace("-", "")
+        sched = await p.get_training_schedule(compact, compact)
+        try:
+            id_in_plan = int(sched.get("maxIdInPlan", 0)) + 1
+        except (TypeError, ValueError, AttributeError):
+            id_in_plan = 1
+        assigned = copy.deepcopy(program)
+        assigned["idInPlan"] = id_in_plan
+        await p.schedule_update(
+            {
+                "entities": [
+                    {
+                        "happenDay": compact,
+                        "idInPlan": id_in_plan,
+                        "sortNoInSchedule": 1,
+                    }
+                ],
+                "programs": [assigned],
+                "versionObjects": [{"id": id_in_plan, "status": 1}],
+                "pbVersion": 2,
+            }
+        )
+        return id_in_plan
+
     async def _create_coros_rest_scheduled(
         self, workout: WorkoutInput, date: str
     ) -> dict[str, Any]:
@@ -1064,49 +1166,13 @@ class FitnessFacade:
                 "(Training Hub REST): connect COROS with email/password "
                 "on the Accounts page in the web app."
             )
-        compact = date.replace("-", "")
-        sport_code = COROS_SPORT_CODES[workout.sport]
-        catalogue_code = 1 if sport_code == 5 else sport_code
-
         async def _create(p: Any) -> int:
-            if not getattr(p, "logged_in", False):
-                _settings = getattr(p, "settings", None)
-                if getattr(_settings, "email", None) and getattr(_settings, "password", None):
-                    await p.login(_settings.email, _settings.password, _settings.region)
-            catalogue = await p.list_exercise_catalogue(catalogue_code)
-            try:
-                if workout.sport == "strength":
-                    payload = canonical_to_coros_rest(workout, catalogue)
-                else:
-                    payload = canonical_to_coros_rest_endurance(workout, catalogue)
-            except ValueError as exc:
-                raise FacadeError(str(exc)) from exc
+            payload = await self._build_coros_rest_payload(p, workout)
             program_id = await p.add_program(payload)
             program = await p.fetch_program(program_id)
             if program is None:
                 program = {**payload, "id": program_id}
-            sched = await p.get_training_schedule(compact, compact)
-            try:
-                id_in_plan = int(sched.get("maxIdInPlan", 0)) + 1
-            except (TypeError, ValueError, AttributeError):
-                id_in_plan = 1
-            program = copy.deepcopy(program)
-            program["idInPlan"] = id_in_plan
-            await p.schedule_update(
-                {
-                    "entities": [
-                        {
-                            "happenDay": compact,
-                            "idInPlan": id_in_plan,
-                            "sortNoInSchedule": 1,
-                        }
-                    ],
-                    "programs": [program],
-                    "versionObjects": [{"id": id_in_plan, "status": 1}],
-                    "pbVersion": 2,
-                }
-            )
-            return id_in_plan
+            return await self._assign_coros_rest_program(p, program, date)
 
         id_in_plan = await self._execute("coros", _create)
         return {
@@ -1200,6 +1266,25 @@ class FitnessFacade:
         provider_name, native_id, refs = await self._resolve_scheduled(opaque_id, provider)
         if native_id in self._tombstone_ids(provider_name):
             raise FacadeNotFound("Scheduled workout not found.")
+        if (
+            provider_name == "coros"
+            and workout.sport in COROS_SPORT_CODES
+            and self._coros_has_password()
+        ):
+            # REST replace: remove the calendar entry, then create
+            # the new workout on the same date (new scheduled id).
+            id_in_plan = str(refs.get("id_in_plan") or "")
+            entry_date = str(refs.get("date") or "")
+            if not id_in_plan.isdigit() or not entry_date:
+                raise FacadeNotFound("Scheduled workout not found.")
+            removed = await self._execute(
+                provider_name,
+                lambda p: p.remove_scheduled_workout_rest(entry_date, id_in_plan),
+            )
+            if not removed:
+                raise FacadeNotFound("Scheduled workout not found.")
+            self._add_tombstone(provider_name, native_id, None)
+            return await self._create_coros_rest_scheduled(workout, entry_date)
         try:
             native = translate_create(provider_name, workout)
         except ValueError as exc:
@@ -1327,9 +1412,18 @@ class FitnessFacade:
         if provider_name == "garmin":
             await self._execute(provider_name, lambda p: p.delete_workout(native_id))
             return {"id": opaque_id, "deleted": True}
-        # COROS: no upstream delete — rename with the marker + tombstone.
+        # COROS via REST: hard delete when REST credentials exist;
+        # fall back to rename + tombstone for MCP-only connections.
         if native_id in self._tombstone_ids("coros"):
             return {"id": opaque_id, "deleted": True}
+        if self._coros_has_rest_creds():
+            try:
+                await self._execute(
+                    "coros", lambda p: p.delete_program(native_id)
+                )
+                return {"id": opaque_id, "deleted": True}
+            except Exception:
+                pass
         original_name: str | None = None
         try:
             detail = await self._execute("coros", lambda p: p.get_workout(native_id))

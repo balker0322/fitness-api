@@ -695,18 +695,31 @@ class CorosProvider(FitnessProvider):
         )
         return str(data)
 
-    async def fetch_program(self, program_id: str) -> dict[str, Any] | None:
-        """Fetch one own program (by id) from the program list."""
+    async def list_programs(self) -> list[dict[str, Any]]:
+        """All own programs via REST (POST training/program/query)."""
         if self._mock:
-            return None
+            return []
         data = await self._request(
             "POST",
             self._url("training/program/query"),
             headers=self._headers(),
             json_body={},
         )
-        for item in data if isinstance(data, list) else []:
-            if isinstance(item, dict) and str(item.get("id")) == str(program_id):
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        if isinstance(data, dict):
+            for key in ("dataList", "list", "programs"):
+                items = data.get(key)
+                if isinstance(items, list):
+                    return [item for item in items if isinstance(item, dict)]
+        return []
+
+    async def fetch_program(self, program_id: str) -> dict[str, Any] | None:
+        """Fetch one own program (by id) from the program list."""
+        if self._mock:
+            return None
+        for item in await self.list_programs():
+            if str(item.get("id")) == str(program_id):
                 return item
         return None
 
@@ -1096,6 +1109,10 @@ class CorosProvider(FitnessProvider):
     # edit and schedule them (running/cycling/trail running) but exposes no
     # delete tool — upstream requires deleting workouts in the COROS app.
 
+    def _rest_available(self) -> bool:
+        """True when Training Hub REST credentials are present."""
+        return bool(self.session.access_token or self.settings.password)
+
     def _mcp_available(self) -> bool:
         """True when read operations should go through official MCP.
 
@@ -1124,6 +1141,22 @@ class CorosProvider(FitnessProvider):
     async def list_workouts(
         self, sport_type: int | None = None, course_type: str | None = None, **_ignored: Any
     ) -> Any:
+        if self._prefer_rest_reads and self._rest_available():
+            workouts = []
+            for item in await self.list_programs():
+                pid = item.get("id")
+                if pid is None:
+                    continue
+                if sport_type is not None and int(item.get("sportType") or 0) != int(sport_type):
+                    continue
+                workouts.append(
+                    {
+                        "workoutId": str(pid),
+                        "name": item.get("name"),
+                        "sportType": item.get("sportType"),
+                    }
+                )
+            return {"dataList": workouts, "source": "rest"}
         arguments: dict[str, Any] = {}
         if sport_type is not None:
             arguments["sportType"] = int(sport_type)
@@ -1137,6 +1170,11 @@ class CorosProvider(FitnessProvider):
         return result
 
     async def get_workout(self, workout_id: str) -> Any:
+        if self._prefer_rest_reads and self._rest_available():
+            program = await self.fetch_program(str(workout_id))
+            if program is None:
+                raise ValueError(f"COROS workout {workout_id} not found.")
+            return {"course": program, "source": "rest"}
         return await self._call_workout_tool(
             "queryWorkoutDetails", {"workoutId": str(workout_id)}
         )
