@@ -1,4 +1,8 @@
-# mink
+<p align="center">
+  <img src="web/ui/public/logos/mink.svg" alt="mink logo" width="120">
+</p>
+
+<h1 align="center">mink</h1>
 
 One web app for all your fitness accounts. Connect **COROS** and/or
 **Garmin** (one account per provider — connect both at once), browse your
@@ -8,7 +12,7 @@ to AI assistants through a per-user MCP server.
 ```
 ┌─────────────┐   ┌──────────────────┐   ┌──────────────┐
 │ React       │──▶│ mink          │──▶│ library/     │
-│ dashboard   │   │ accounts, creds, │   │ COROS MCP +  │
+│ dashboard   │   │ accounts, creds, │   │ COROS REST +  │
 │ (web/ui)    │◀──│ MCP endpoint     │◀──│ Garmin API   │
 └─────────────┘   └──────────────────┘   └──────────────┘
 ```
