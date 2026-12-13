@@ -56,10 +56,11 @@ class ProviderConnection(Base):
 
 
 class WorkoutTombstone(Base):
-    """Soft-deleted workouts (COROS has no upstream delete).
+    """Locally hidden workouts.
 
-    A tombstone hides the workout from unified views even though the
-    (renamed) workout still exists in the COROS library.
+    Tombstones preserve the pre-REST COROS soft-delete behavior and
+    remain a last-resort hide if an upstream removal cannot be
+    completed. Normal deletions remove the upstream workout.
     """
 
     __tablename__ = "workout_tombstones"

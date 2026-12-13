@@ -532,6 +532,9 @@ def test_mcp_initialize_and_tools_list(client):
         "delete_scheduled_workout",
         "get_profile",
     } <= names
+    delete_tool = next(t for t in tools if t["name"] == "delete_scheduled_workout")
+    assert "Training Hub REST" in delete_tool["description"]
+    assert "DELETED: " not in delete_tool["description"]
     # No workout-template library in the MCP toolset anymore.
     assert names.isdisjoint(
         {
@@ -609,10 +612,11 @@ def test_coros_scheduled_workout_read_update_delete_via_rest(client):
 
     result = mcp_tool(
         client, token, "delete_scheduled_workout",
-        {"scheduled_workout_id": scheduled_id},
+        {"scheduled_workout_id": updated["id"]},
     )
     assert result["deleted"] is True
     assert fake.deleted_hard is False
+    assert all(p.get("name") != "Tempo Updated" for _, p in fake.rest_schedule)
 
     listed_after = mcp_tool(
         client, token, "list_schedule",
@@ -1520,6 +1524,7 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
     assert deleted_coros["provider"] == "coros"
     assert deleted_coros["deleted"] is True
     assert coros.deleted_hard is False
+    assert all(p.get("name") != "Easy Run Updated" for _, p in coros.rest_schedule)
     remaining = mcp_tool(client, token, "list_schedule", {})
     assert {s["title"] for s in remaining["schedule"]} == {
         "COROS Targeted",

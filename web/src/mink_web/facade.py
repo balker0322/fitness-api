@@ -3,10 +3,10 @@
 Reads return canonical shapes merged across every connected account
 and use opaque signed ids. Writes target exactly one account: the
 explicitly selected provider when given, otherwise the user's default
-connection. The facade translates canonical <-> native and hides
-provider quirks — notably COROS deletion, which upstream does not
-support: the workout is renamed with a reserved marker and tombstoned
-locally, so unified views behave exactly like Garmin's real delete.
+connection. The facade translates canonical <-> native. COROS
+scheduled entries are deleted through Training Hub REST; local
+tombstones are retained for legacy pre-REST deletions and as a
+last-resort hide if an upstream removal cannot be completed.
 """
 
 from __future__ import annotations
@@ -44,10 +44,10 @@ from mink_web.providers import (
 )
 from mink_web.security import sign_payload, verify_payload
 
+# Legacy markers created by the pre-REST COROS connector. They are no
+# longer assigned to new deletions; retaining them keeps any workout
+# renamed by that old path hidden in unified views.
 DELETED_MARKER = "__FITNESS_API_DELETED__::"
-# User-visible prefix for COROS scheduled workouts deleted through this
-# app (upstream has no scheduled-delete). A prefix — not a suffix — so
-# it stays visible when the watch truncates the workout name.
 SCHEDULED_DELETED_PREFIX = "DELETED: "
 
 
@@ -180,19 +180,6 @@ def _find_id_in_plan(obj: Any) -> str | None:
             match = re.search(r"idInPlan\"?\s*[:=]\s*\"?(\d+)", node)
             if match:
                 return match.group(1)
-    return None
-
-
-def _find_name_field(course: dict[str, Any]) -> tuple[str, Any] | None:
-    for key in ("name", "workoutName", "courseName", "title"):
-        if isinstance(course.get(key), str):
-            return key, course[key]
-    for key in ("course", "workout", "data"):
-        inner = course.get(key)
-        if isinstance(inner, dict):
-            found = _find_name_field(inner)
-            if found:
-                return found
     return None
 
 
@@ -409,7 +396,7 @@ class MinkFacade:
                 pass
         return result
 
-    # tombstones (COROS soft-delete)
+    # tombstones (legacy deletions and last-resort local hides)
 
     def _tombstone_ids(self, provider_name: str) -> set[str]:
         rows = (
@@ -1279,44 +1266,11 @@ class MinkFacade:
                             "date": refs.get("date"),
                             "deleted": True,
                         }
-            # COROS has no scheduled-delete upstream tool. Best-effort
-            # rename the occurrence upstream with a DELETED prefix so
-            # it is obvious on the watch/COROS app that it is slated
-            # for deletion (a prefix survives name truncation), then
-            # hide it in unified views via a tombstone. Removal in the
-            # COROS app erases it upstream for good.
-            original_name: str | None = None
-            id_in_plan = str(refs.get("id_in_plan") or "")
-            if id_in_plan.isdigit() and refs.get("date"):
-                try:
-                    detail = await self._execute(
-                        provider_name,
-                        lambda p: p.get_scheduled_workout(refs["date"], id_in_plan),
-                    )
-                except Exception:
-                    detail = None
-                course = _find_course(detail) if detail is not None else None
-                if course:
-                    found = _find_name_field(course)
-                    if found:
-                        key, original_name = found
-                        if not str(original_name or "").startswith(
-                            SCHEDULED_DELETED_PREFIX
-                        ):
-                            renamed = copy.deepcopy(course)
-                            renamed[key] = SCHEDULED_DELETED_PREFIX + (
-                                original_name or ""
-                            )
-                            try:
-                                await self._execute(
-                                    provider_name,
-                                    lambda p: p.update_scheduled_workout(
-                                        refs["date"], id_in_plan, renamed
-                                    ),
-                                )
-                            except Exception:
-                                pass  # tombstone below still hides it
-            self._add_tombstone(provider_name, native_id, original_name)
+            # Last resort only: hide the occurrence locally without
+            # renaming or otherwise updating the upstream workout.
+            # Normal COROS scheduled deletions take the REST removal
+            # path above.
+            self._add_tombstone(provider_name, native_id, None)
             return {"id": opaque_id, "date": refs.get("date"), "deleted": True}
         scheduled_id = str(refs.get("scheduled_id") or "")
         if not scheduled_id:
