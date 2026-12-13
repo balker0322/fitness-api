@@ -752,3 +752,36 @@ def test_data_schedule_unavailable_without_capable_account(client):
 def test_data_endpoints_require_auth(client):
     assert client.get("/api/data/activities").status_code == 401
     assert client.get("/api/data/capabilities").status_code == 401
+
+
+def test_data_workout_crud_endpoints(client):
+    register(client)
+    connect(client, "coros")
+
+    created = client.post(
+        "/api/data/workouts",
+        json={
+            "name": "API Run",
+            "sport": "running",
+            "segments": [
+                {"steps": [{"kind": "duration", "duration_seconds": 600, "intensity": "active"}]}
+            ],
+        },
+    )
+    assert created.status_code == 200, created.text
+    workout_id = created.json()["id"]
+    assert workout_id
+
+    scheduled = client.post(
+        f"/api/data/workouts/{workout_id}/schedule", json={"date": "2026-12-20"}
+    )
+    assert scheduled.status_code == 200, scheduled.text
+    assert scheduled.json()["scheduledDate"] == "2026-12-20"
+
+    deleted = client.delete(f"/api/data/workouts/{workout_id}")
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["deleted"] is True
+
+    # Invalid workout payloads are rejected with 422, not a 500.
+    bad = client.post("/api/data/workouts", json={"name": "Nope", "sport": "running", "segments": []})
+    assert bad.status_code == 422

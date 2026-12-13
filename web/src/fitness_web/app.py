@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from fitness_api.errors import ProviderAuthError, ProviderHttpError
 from fitness_web import mcp_server
+from fitness_web.canonical import WorkoutInput
 from fitness_web.config import WebSettings
 from fitness_web.facade import FacadeAuthRequired, FacadeError, FacadeNotFound, FitnessFacade
 from fitness_web.db import ProviderConnection, User, make_engine, make_session_factory
@@ -136,7 +137,8 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
     # may be absent, in which case / serves the legacy static page.
     ui_dir = STATIC_DIR / "app"
     if (ui_dir / "index.html").exists():
-        app.mount("/assets", StaticFiles(directory=ui_dir / "assets"), name="ui-assets")
+        # Vite emits unhashed-dir assets at the dist root (base=/assets/).
+        app.mount("/assets", StaticFiles(directory=ui_dir), name="ui-assets")
 
     def get_db():
         session = session_factory()
@@ -444,6 +446,53 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
         except FacadeError as exc:
             raise _data_error(exc) from exc
         return out | {"available": True}
+
+    @app.post("/api/data/workouts")
+    async def data_create_workout(
+        request: Request,
+        payload: dict,
+        user: User = Depends(current_user),
+        db: Session = Depends(get_db),
+    ):
+        from pydantic import ValidationError
+
+        date = payload.pop("date", None) or None
+        try:
+            workout = WorkoutInput.model_validate(payload)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid workout: {exc}") from exc
+        try:
+            return await _facade(request, user, db).create_workout(workout, date=date)
+        except FacadeError as exc:
+            raise _data_error(exc) from exc
+
+    @app.post("/api/data/workouts/{workout_id}/schedule")
+    async def data_schedule_workout(
+        request: Request,
+        workout_id: str,
+        payload: dict,
+        user: User = Depends(current_user),
+        db: Session = Depends(get_db),
+    ):
+        date = (payload or {}).get("date")
+        if not date:
+            raise HTTPException(status_code=422, detail="date (yyyy-mm-dd) is required.")
+        try:
+            return await _facade(request, user, db).schedule_workout(workout_id, date)
+        except FacadeError as exc:
+            raise _data_error(exc) from exc
+
+    @app.delete("/api/data/workouts/{workout_id}")
+    async def data_delete_workout(
+        request: Request,
+        workout_id: str,
+        user: User = Depends(current_user),
+        db: Session = Depends(get_db),
+    ):
+        try:
+            return await _facade(request, user, db).delete_workout(workout_id)
+        except FacadeError as exc:
+            raise _data_error(exc) from exc
 
     return app
 
