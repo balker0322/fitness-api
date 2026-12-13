@@ -208,6 +208,39 @@ class FitnessFacade:
             raise FacadeError("No fitness provider is connected. Connect one in the web app first.")
         return conn.provider
 
+    def _connections(self) -> list[ProviderConnection]:
+        """All of the user's provider connections (one account per
+        provider). Reads aggregate across every connected provider;
+        writes target the default connection."""
+        return (
+            self.session.query(ProviderConnection)
+            .filter(ProviderConnection.user_id == self.user.id)
+            .order_by(ProviderConnection.id)
+            .all()
+        )
+
+    def _provider_names(self) -> list[str]:
+        names = [c.provider for c in self._connections()]
+        if not names:
+            raise FacadeError(
+                "No fitness provider is connected. Connect one in the web app first."
+            )
+        return names
+
+    def _is_authorized(self, conn: ProviderConnection) -> bool:
+        if conn.provider == "coros":
+            try:
+                creds = decrypt_creds(self.settings, conn)
+                status = coros_mcp_status(creds)
+                return bool(
+                    status.get("mcpTokenValid")
+                    or status.get("restAuthorized")
+                    or creds.get("mcp_refresh_token")
+                )
+            except Exception:
+                return False
+        return conn.status == "connected"
+
     async def _build(self, provider_name: str):
         conn = get_connection(self.session, self.user.id, provider_name)
         if conn is None:
@@ -324,15 +357,10 @@ class FitnessFacade:
             ),
         }
 
-    def _capabilities(self, provider_name: str | None) -> dict[str, Any]:
-        """Abstract capability flags for the connected account.
-
-        Keyed internally by provider; projected to clients without
-        naming the provider. Operations the account can't perform
-        are simply false here (and fail with a generic error if
-        called anyway).
-        """
-        supported = provider_name in ("coros", "garmin")
+    def _merged_capabilities(self, provider_names: list[str]) -> dict[str, Any]:
+        """Abstract capability flags merged across connected accounts:
+        an operation is available if any connected account supports it."""
+        supported = any(n in ("coros", "garmin") for n in provider_names)
         return {
             "profile": supported,
             "activities": {"list": supported, "get": supported},
@@ -344,47 +372,48 @@ class FitnessFacade:
                 "assignToSchedule": supported,
                 "delete": supported,
             },
-            "schedule": {"list": provider_name == "coros"},
-            "browserAuthorization": provider_name == "coros",
+            "schedule": {"list": any(n == "coros" for n in provider_names)},
+            "browserAuthorization": any(n == "coros" for n in provider_names),
         }
 
+    def _capabilities(self, provider_name: str | None) -> dict[str, Any]:
+        return self._merged_capabilities([provider_name] if provider_name else [])
+
     async def get_capabilities(self) -> dict[str, Any]:
-        """Describe the connected account abstractly: authorization
-        state plus capability flags, with no provider identity."""
-        conn = self._default_connection()
-        if conn is None:
+        """Describe the connected accounts abstractly: authorization
+        state plus merged capability flags, with no provider identity."""
+        conns = self._connections()
+        if not conns:
             return {
                 "connected": False,
                 "authorization": "required",
                 "capabilities": self._capabilities(None),
             }
-        authorization = "required"
-        if conn.provider == "coros":
-            try:
-                creds = decrypt_creds(self.settings, conn)
-                status = coros_mcp_status(creds)
-                if (
-                    status.get("mcpTokenValid")
-                    or status.get("restAuthorized")
-                    or creds.get("mcp_refresh_token")
-                ):
-                    authorization = "ok"
-            except Exception:
-                authorization = "required"
-        elif conn.status == "connected":
-            authorization = "ok"
         return {
             "connected": True,
-            "authorization": authorization,
-            "capabilities": self._capabilities(conn.provider),
+            "authorization": (
+                "ok" if any(self._is_authorized(c) for c in conns) else "required"
+            ),
+            "accounts": len(conns),
+            "capabilities": self._merged_capabilities([c.provider for c in conns]),
         }
 
     # profile / activities
 
     async def get_profile(self) -> dict[str, Any]:
-        provider_name = self._default_provider_name()
-        result = await self._execute(provider_name, lambda p: p.profile())
-        return {"profile": _strip_sensitive(result)}
+        """One profile per connected account. Accounts whose profile
+        cannot be read are skipped; if none can, the first error wins."""
+        profiles: list[dict[str, Any]] = []
+        errors: list[Exception] = []
+        for provider_name in self._provider_names():
+            try:
+                result = await self._execute(provider_name, lambda p: p.profile())
+                profiles.append(_strip_sensitive(result))
+            except Exception as exc:  # keep going: other accounts may work
+                errors.append(exc)
+        if not profiles and errors:
+            raise errors[0]
+        return {"profiles": profiles, "count": len(profiles)}
 
     def _activity_summary(self, provider_name: str, item: Any) -> dict[str, Any] | None:
         if not isinstance(item, dict):
@@ -419,21 +448,46 @@ class FitnessFacade:
         end_date: str | None = None,
         sport: str | None = None,
     ) -> dict[str, Any]:
-        provider_name = self._default_provider_name()
-        result = await self._execute(
-            provider_name, lambda p: p.list_activities(page=page, size=size)
-        )
-        items = _find_items(result, ("dataList", "activities", "list", "items", "result"))
-        summaries = [
-            s for item in items if (s := self._activity_summary(provider_name, item))
-        ]
+        """Activities merged across all connected accounts, newest
+        first, then paginated. Accounts that fail are skipped (the
+        error surfaces only when every account fails)."""
+        names = self._provider_names()
+        page = max(page, 1)
+        size = max(size, 1)
+        # Fetch enough from each account to cover the requested page of
+        # the merged, sorted result (providers cap their own paging).
+        want = min(page * size, 100)
+        summaries: list[dict[str, Any]] = []
+        errors: list[Exception] = []
+        for provider_name in names:
+            try:
+                result = await self._execute(
+                    provider_name,
+                    lambda p, w=want: p.list_activities(page=1, size=w),
+                )
+            except Exception as exc:
+                errors.append(exc)
+                continue
+            items = _find_items(
+                result, ("dataList", "activities", "list", "items", "result")
+            )
+            summaries.extend(
+                s
+                for item in items
+                if (s := self._activity_summary(provider_name, item))
+            )
+        if not summaries and errors and len(errors) == len(names):
+            raise errors[0]
         if start_date:
             summaries = [s for s in summaries if (s.get("date") or "")[:10] >= start_date]
         if end_date:
             summaries = [s for s in summaries if (s.get("date") or "")[:10] <= end_date]
         if sport:
             summaries = [s for s in summaries if s.get("sport") == sport]
-        return {"activities": summaries, "count": len(summaries)}
+        summaries.sort(key=lambda s: s.get("date") or "", reverse=True)
+        total = len(summaries)
+        start = (page - 1) * size
+        return {"activities": summaries[start : start + size], "count": total}
 
     async def get_activity(self, opaque_id: str) -> dict[str, Any]:
         provider_name, native_id, sport = await self._resolve_pair(opaque_id)
@@ -472,12 +526,26 @@ class FitnessFacade:
         }
 
     async def list_workouts(self) -> dict[str, Any]:
-        provider_name = self._default_provider_name()
-        result = await self._execute(provider_name, lambda p: p.list_workouts())
-        items = _find_items(result, ("dataList", "workouts", "list", "items", "result"))
-        summaries = [
-            s for item in items if (s := self._workout_summary(provider_name, item))
-        ]
+        """Saved templates merged across all connected accounts."""
+        summaries: list[dict[str, Any]] = []
+        errors: list[Exception] = []
+        names = self._provider_names()
+        for provider_name in names:
+            try:
+                result = await self._execute(provider_name, lambda p: p.list_workouts())
+            except Exception as exc:
+                errors.append(exc)
+                continue
+            items = _find_items(
+                result, ("dataList", "workouts", "list", "items", "result")
+            )
+            summaries.extend(
+                s
+                for item in items
+                if (s := self._workout_summary(provider_name, item))
+            )
+        if not summaries and errors and len(errors) == len(names):
+            raise errors[0]
         return {"workouts": summaries, "count": len(summaries)}
 
     async def get_workout(self, opaque_id: str) -> dict[str, Any]:
@@ -541,37 +609,56 @@ class FitnessFacade:
         *workouts* are saved templates; *schedule* entries are the
         planned occurrences of workouts on specific dates.
         """
-        provider_name = self._default_provider_name()
-        if not self._capabilities(provider_name)["schedule"]["list"]:
+        names = self._provider_names()
+        capable = [
+            n for n in names if self._capabilities(n)["schedule"]["list"]
+        ]
+        if not capable:
             raise FacadeError(
                 "Reading the schedule is not available for the connected account."
             )
         today = date.today()
         start = start_date or today.isoformat()
         end = end_date or (today + timedelta(days=13)).isoformat()
-        result = await self._execute(
-            provider_name, lambda p: p.get_schedule(start, end)
-        )
-        items = _find_items(result, ("scheduleList", "schedules", "list", "items"))
         scheduled: list[dict[str, Any]] = []
-        for item in items:
-            if not isinstance(item, dict):
+        errors: list[Exception] = []
+        for provider_name in capable:
+            try:
+                result = await self._execute(
+                    provider_name, lambda p: p.get_schedule(start, end)
+                )
+            except Exception as exc:
+                errors.append(exc)
                 continue
-            day = _first_str(item, ("date",))
-            if not day:
-                hd = _first_str(item, ("happenDay",)) or ""
-                day = f"{hd[:4]}-{hd[4:6]}-{hd[6:8]}" if len(hd) == 8 and hd.isdigit() else hd
-            title = _first_str(item, ("workoutName", "name", "title"))
-            native = (
-                _first_str(item, ("idInPlan", "workoutId", "id")) or title or day or ""
-            )
-            scheduled.append(
-                {
-                    "id": self._opaque(provider_name, f"schedule:{day}:{native}"),
-                    "date": day,
-                    "title": title,
-                }
-            )
+            items = _find_items(result, ("scheduleList", "schedules", "list", "items"))
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                day = _first_str(item, ("date",))
+                if not day:
+                    hd = _first_str(item, ("happenDay",)) or ""
+                    day = (
+                        f"{hd[:4]}-{hd[4:6]}-{hd[6:8]}"
+                        if len(hd) == 8 and hd.isdigit()
+                        else hd
+                    )
+                title = _first_str(item, ("workoutName", "name", "title"))
+                native = (
+                    _first_str(item, ("idInPlan", "workoutId", "id"))
+                    or title
+                    or day
+                    or ""
+                )
+                scheduled.append(
+                    {
+                        "id": self._opaque(provider_name, f"schedule:{day}:{native}"),
+                        "date": day,
+                        "title": title,
+                    }
+                )
+        if not scheduled and errors and len(errors) == len(capable):
+            raise errors[0]
+        scheduled.sort(key=lambda s: s.get("date") or "")
         return {"schedule": scheduled, "count": len(scheduled)}
 
     async def delete_workout(self, opaque_id: str) -> dict[str, Any]:

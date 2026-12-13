@@ -502,7 +502,12 @@ requires-dist = [
 provides-extras = ["server"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8.0" }]
+dev = [
+    { name = "fastapi", specifier = ">=0.115" },
+    { name = "pytest", specifier = ">=8.0" },
+    { name = "python-multipart", specifier = ">=0.0.9" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
+]
 
 [[package]]
 name = "fitness-web"

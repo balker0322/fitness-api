@@ -112,6 +112,18 @@ class FakeGarminProvider:
     async def profile(self):
         return {"email": "g@b.c"}
 
+    async def list_activities(self, page=1, size=20, **kwargs):
+        return {
+            "activities": [
+                {
+                    "activityId": 99,
+                    "name": "Garmin Run",
+                    "sportType": {"sportTypeId": 1, "sportTypeKey": "running"},
+                    "startTimeLocal": "2026-12-05 06:00:00",
+                }
+            ]
+        }
+
     async def list_workouts(self, **kwargs):
         return [{"workoutId": 11, "workoutName": "Tempo", "sportType": {"sportTypeKey": "running"}}]
 
@@ -662,4 +674,81 @@ def test_oauth_only_coros_serves_workouts_and_activities(client, monkeypatch):
     assert activities["count"] == 1
     assert activities["activities"][0]["sport"] == "running"
     profile = mcp_tool(client, token, "get_profile")
-    assert "profile" in profile
+    assert profile["count"] == 1
+    assert profile["profiles"][0]["email"] == "a@b.c"
+    assert "accessToken" not in profile["profiles"][0]
+
+
+def test_mcp_multi_provider_aggregation(client):
+    # One account per provider, both connected at once: reads merge
+    # across accounts instead of picking a single default provider.
+    register(client)
+    connect(client, "coros")
+    connect(client, "garmin")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+
+    caps = mcp_tool(client, token, "get_capabilities")
+    assert caps["connected"] is True
+    assert caps["accounts"] == 2
+    assert caps["authorization"] == "ok"
+    assert caps["capabilities"]["schedule"]["list"] is True
+    assert caps["capabilities"]["browserAuthorization"] is True
+    assert "coros" not in str(caps).lower()
+    assert "garmin" not in str(caps).lower()
+
+    activities = mcp_tool(client, token, "list_activities")
+    assert activities["count"] == 2
+    titles = [a["title"] for a in activities["activities"]]
+    # Newest first across accounts (Garmin 12-05 before COROS 12-01).
+    assert activities["activities"][0]["title"] == "Garmin Run"
+    assert any(t and "Run" in t for t in titles)
+
+    workouts = mcp_tool(client, token, "list_workouts")
+    assert {w["name"] for w in workouts["workouts"]} == {"Easy Run", "Tempo"}
+
+    profiles = mcp_tool(client, token, "get_profile")
+    assert profiles["count"] == 2
+    assert {p.get("email") for p in profiles["profiles"]} == {"a@b.c", "g@b.c"}
+
+    # Schedule reading is supported by one account; the other is
+    # skipped rather than failing the whole call.
+    schedule = mcp_tool(client, token, "list_schedule", {})
+    assert schedule["count"] == 1
+    assert schedule["schedule"][0]["title"] == "Tempo Run"
+
+
+def test_data_endpoints_aggregate_accounts(client):
+    register(client)
+    connect(client, "coros")
+    connect(client, "garmin")
+
+    caps = client.get("/api/data/capabilities").json()
+    assert caps["connected"] is True
+    assert caps["accounts"] == 2
+
+    activities = client.get("/api/data/activities").json()
+    assert activities["count"] == 2
+    assert activities["activities"][0]["title"] == "Garmin Run"
+
+    workouts = client.get("/api/data/workouts").json()
+    assert {w["name"] for w in workouts["workouts"]} == {"Easy Run", "Tempo"}
+
+    profiles = client.get("/api/data/profiles").json()
+    assert profiles["count"] == 2
+
+    schedule = client.get("/api/data/schedule").json()
+    assert schedule["available"] is True
+    assert schedule["count"] == 1
+
+
+def test_data_schedule_unavailable_without_capable_account(client):
+    register(client)
+    connect(client, "garmin")
+    out = client.get("/api/data/schedule").json()
+    assert out == {"schedule": [], "count": 0, "available": False}
+
+
+def test_data_endpoints_require_auth(client):
+    assert client.get("/api/data/activities").status_code == 401
+    assert client.get("/api/data/capabilities").status_code == 401

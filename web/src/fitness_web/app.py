@@ -13,11 +13,13 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 from fitness_api.errors import ProviderAuthError, ProviderHttpError
 from fitness_web import mcp_server
 from fitness_web.config import WebSettings
+from fitness_web.facade import FacadeAuthRequired, FacadeError, FacadeNotFound, FitnessFacade
 from fitness_web.db import ProviderConnection, User, make_engine, make_session_factory
 from fitness_web.providers import (
     complete_coros_oauth,
@@ -130,6 +132,11 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
     app.state.session_factory = session_factory
     app.add_middleware(McpAuthMiddleware, settings=settings, session_factory=session_factory)
     app.mount("/mcp", mcp_app_server.streamable_http_app())
+    # Built React UI (web/ui) lands here in the Docker image; in dev it
+    # may be absent, in which case / serves the legacy static page.
+    ui_dir = STATIC_DIR / "app"
+    if (ui_dir / "index.html").exists():
+        app.mount("/assets", StaticFiles(directory=ui_dir / "assets"), name="ui-assets")
 
     def get_db():
         session = session_factory()
@@ -202,6 +209,9 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
 
     @app.get("/")
     async def index():
+        built = STATIC_DIR / "app" / "index.html"
+        if built.exists():
+            return FileResponse(built)
         page = STATIC_DIR / "index.html"
         if page.exists():
             return FileResponse(page)
@@ -355,6 +365,85 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
             user.default_provider = remaining[0].provider if remaining else None
             db.commit()
         return me_payload(db, user)
+
+    # -- dashboard data (aggregates every connected account) ---------------------
+
+    def _facade(request: Request, user: User, db: Session) -> FitnessFacade:
+        return FitnessFacade(db, settings, user, base_url=public_base(request))
+
+    def _data_error(exc: Exception) -> HTTPException:
+        if isinstance(exc, FacadeAuthRequired):
+            return HTTPException(status_code=401, detail=str(exc))
+        if isinstance(exc, FacadeNotFound):
+            return HTTPException(status_code=404, detail=str(exc))
+        return HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/data/capabilities")
+    async def data_capabilities(
+        request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)
+    ):
+        try:
+            return await _facade(request, user, db).get_capabilities()
+        except FacadeError as exc:
+            raise _data_error(exc) from exc
+
+    @app.get("/api/data/profiles")
+    async def data_profiles(
+        request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)
+    ):
+        try:
+            return await _facade(request, user, db).get_profile()
+        except FacadeError as exc:
+            raise _data_error(exc) from exc
+
+    @app.get("/api/data/activities")
+    async def data_activities(
+        request: Request,
+        page: int = 1,
+        size: int = 20,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        sport: str | None = None,
+        user: User = Depends(current_user),
+        db: Session = Depends(get_db),
+    ):
+        try:
+            return await _facade(request, user, db).list_activities(
+                page=page,
+                size=size,
+                start_date=start_date,
+                end_date=end_date,
+                sport=sport,
+            )
+        except FacadeError as exc:
+            raise _data_error(exc) from exc
+
+    @app.get("/api/data/workouts")
+    async def data_workouts(
+        request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)
+    ):
+        try:
+            return await _facade(request, user, db).list_workouts()
+        except FacadeError as exc:
+            raise _data_error(exc) from exc
+
+    @app.get("/api/data/schedule")
+    async def data_schedule(
+        request: Request,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        user: User = Depends(current_user),
+        db: Session = Depends(get_db),
+    ):
+        facade = _facade(request, user, db)
+        caps = await facade.get_capabilities()
+        if not caps["capabilities"]["schedule"]["list"]:
+            return {"schedule": [], "count": 0, "available": False}
+        try:
+            out = await facade.list_schedule(start_date, end_date)
+        except FacadeError as exc:
+            raise _data_error(exc) from exc
+        return out | {"available": True}
 
     return app
 

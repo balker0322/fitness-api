@@ -73,7 +73,8 @@ def build_mcp_server() -> FastMCP:
 
     @mcp.tool()
     async def get_profile() -> dict[str, Any]:
-        """Get the connected account's profile."""
+        """Get the profile of every connected account (one entry per
+        account; a user may connect one account per provider)."""
         return await _run(lambda f: f.get_profile())
 
     @mcp.tool()
@@ -109,7 +110,7 @@ def build_mcp_server() -> FastMCP:
         sport: str | None = None,
     ) -> dict[str, Any]:
         """List recent activities — recorded (completed) workouts — from
-        the connected account.
+        all connected accounts, merged and newest first.
 
         Dates are yyyy-mm-dd. Sport is a canonical name such as running,
         cycling, or swimming. Returns summaries with opaque ids; pass an
@@ -128,7 +129,8 @@ def build_mcp_server() -> FastMCP:
 
     @mcp.tool()
     async def list_workouts() -> dict[str, Any]:
-        """List saved workout templates in the workout library.
+        """List saved workout templates from all connected accounts'
+        workout libraries.
 
         Templates are reusable workout definitions. A template placed
         on a calendar date appears in list_schedule, not here; an
@@ -161,6 +163,7 @@ def build_mcp_server() -> FastMCP:
         date: optional yyyy-mm-dd; when given, a scheduled occurrence
         of the new workout is also placed on the schedule for that
         date (visible via list_schedule).
+        The template is created in the default connected account.
         """
         workout = _workout(name, sport, segments)
         return await _run(lambda f: f.create_workout(workout, date=date))
@@ -190,7 +193,8 @@ def build_mcp_server() -> FastMCP:
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> dict[str, Any]:
-        """List planned workouts on the schedule within a date range.
+        """List planned workouts on the schedule within a date range,
+        merged across connected accounts that support schedule reading.
 
         Schedule entries are workout occurrences assigned to specific
         calendar dates — distinct from the workout template library
