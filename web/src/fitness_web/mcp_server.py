@@ -190,11 +190,26 @@ def build_mcp_server() -> FastMCP:
         [{"kind": "duration", "duration_seconds": 180, "intensity":
         "interval"}, {"kind": "duration", "duration_seconds": 90,
         "intensity": "recovery"}]}, then a cooldown segment. Steps
-        may carry an absolute pace target via both
+        may carry an absolute pace target: give both
         "pace_min_seconds_per_km" (fast bound, e.g. 270 = 4:30/km)
-        and "pace_max_seconds_per_km" (slow bound, e.g. 300 = 5:00/km);
-        supported on Garmin and COROS. There are no
-        heart-rate/cadence/power targets.
+        and "pace_max_seconds_per_km" (slow bound, e.g. 300 = 5:00/km),
+        OR a single "pace_seconds_per_km" (e.g. 330 for 5:30/km),
+        which expands to a +-15 s/km range automatically — prefer
+        the single field when the user names one pace. Supported on
+        Garmin and COROS. There are no heart-rate/cadence/power
+        targets.
+
+        Strength workouts (sport "strength", Garmin): steps are
+        exercises by reps ({"kind": "reps", "reps": 12, "movement":
+        "Squat"}) or time ({"kind": "duration", "duration_seconds":
+        45, "movement": "Plank"}); every exercise step must name its
+        movement. Use segment "repeat" for sets and duration steps
+        with intensity "rest"/"recovery" between exercises.
+        Example circuit: {"repeat": 3, "steps": [{"kind": "reps",
+        "reps": 12, "movement": "Squat"}, {"kind": "reps", "reps": 10,
+        "movement": "Push Up"}, {"kind": "duration",
+        "duration_seconds": 60, "intensity": "rest"}]}. COROS
+        strength creation is not yet supported.
         Sport: running,
         cycling, trail_running, swimming, strength, walking, hiking,
         or other (COROS supports running/cycling/trail_running).

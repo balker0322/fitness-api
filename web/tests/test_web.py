@@ -1121,6 +1121,125 @@ def test_mcp_coros_scheduled_create_with_pace_target(client):
     assert sections[1]["intensityValueEnd"] == 300
 
 
+def test_canonical_single_pace_expands_to_range():
+    w = WorkoutInput(
+        name="Easy",
+        sport="running",
+        segments=[
+            {
+                "steps": [
+                    {
+                        "kind": "duration",
+                        "duration_seconds": 300,
+                        "intensity": "interval",
+                        "pace_seconds_per_km": 330,
+                    }
+                ]
+            }
+        ],
+    )
+    step = w.segments[0].steps[0]
+    assert step.pace_min_seconds_per_km == 315
+    assert step.pace_max_seconds_per_km == 345
+
+    # The expanded range reaches both providers unchanged.
+    coros = canonical_to_coros(w)
+    assert coros["sections"][0]["intensityValueStart"] == 315
+    assert coros["sections"][0]["intensityValueEnd"] == 345
+
+    with pytest.raises(Exception):
+        WorkoutInput(
+            name="Conflict",
+            sport="running",
+            segments=[
+                {
+                    "steps": [
+                        {
+                            "kind": "duration",
+                            "duration_seconds": 300,
+                            "pace_seconds_per_km": 330,
+                            "pace_min_seconds_per_km": 300,
+                            "pace_max_seconds_per_km": 360,
+                        }
+                    ]
+                }
+            ],
+        )
+
+
+def _strength_workout() -> WorkoutInput:
+    return WorkoutInput(
+        name="Strength Day",
+        sport="strength",
+        segments=[
+            {
+                "name": "Circuit",
+                "repeat": 3,
+                "steps": [
+                    {"kind": "reps", "reps": 12, "movement": "Squat"},
+                    {"kind": "reps", "reps": 10, "movement": "pushup"},
+                    {"kind": "duration", "duration_seconds": 60, "intensity": "rest"},
+                ],
+            },
+            {"steps": [{"kind": "duration", "duration_seconds": 45, "movement": "Plank"}]},
+        ],
+    )
+
+
+def test_canonical_garmin_strength_roundtrip():
+    native = canonical_to_garmin(_strength_workout())
+    assert native["sportType"]["sportTypeKey"] == "strength_training"
+    assert len(native["workoutSegments"]) == 1
+
+    found = {}
+
+    def _walk(o):
+        if isinstance(o, dict):
+            if o.get("type") == "ExecutableStepDTO":
+                key = o.get("category") or (o.get("stepType") or {}).get("stepTypeKey")
+                found.setdefault(key, []).append(o)
+            for v in o.values():
+                _walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                _walk(v)
+
+    _walk(native)
+    squat = found["SQUAT"][0]
+    assert (squat["endCondition"] or {}).get("conditionTypeKey") == "reps"
+    assert squat["endConditionValue"] == 12.0
+    assert squat["description"] == "Squat"
+    assert found["PUSH_UP"][0]["endConditionValue"] == 10.0
+    assert found["PLANK"][0]["endConditionValue"] == 45.0
+
+    back = garmin_to_canonical(native)
+    assert back["sport"] == "strength"
+    assert back["segments"][0]["repeat"] == 3
+    steps = [s for seg in back["segments"] for s in seg["steps"]]
+    by_movement = {s.get("movement"): s for s in steps if s.get("movement")}
+    assert by_movement["Squat"]["kind"] == "reps"
+    assert by_movement["Squat"]["reps"] == 12
+    assert by_movement["Plank"]["kind"] == "duration"
+
+
+def test_canonical_strength_validation():
+    with pytest.raises(Exception):
+        WorkoutInput(
+            name="No Movement",
+            sport="strength",
+            segments=[{"steps": [{"kind": "reps", "reps": 10}]}],
+        )
+    with pytest.raises(Exception):
+        WorkoutInput(
+            name="Reps On Run",
+            sport="running",
+            segments=[{"steps": [{"kind": "reps", "reps": 10, "movement": "Squat"}]}],
+        )
+    # COROS strength creation is not supported yet (schema probe pending).
+    with pytest.raises(Exception):
+        canonical_to_coros(_strength_workout())
+
+
 def test_coros_auth_error_is_translated(client):
     FAKES["coros"].auth_error = True
     register(client)

@@ -21,20 +21,26 @@ from pydantic import BaseModel, Field, model_validator
 Sport = Literal[
     "running", "cycling", "trail_running", "swimming", "strength", "walking", "hiking", "other"
 ]
-StepKind = Literal["duration", "distance", "lap", "open"]
+StepKind = Literal["duration", "distance", "lap", "open", "reps"]
 
 
 class StepInput(BaseModel):
     kind: StepKind = "duration"
     duration_seconds: float | None = None
     distance_meters: float | None = None
+    reps: int | None = Field(default=None, ge=1)
+    # Exercise/step label, e.g. "Squat", "Push Up", "Plank". Required
+    # on strength exercise steps so every movement is named.
+    movement: str | None = None
     # warmup | interval | recovery | cooldown | rest | active
     intensity: str | None = None
     # Optional absolute pace target in seconds per km: min is the
     # fastest pace (270 = 4:30/km), max the slowest (300 = 5:00/km).
-    # Both or neither.
+    # Both or neither — or give a single pace_seconds_per_km, which
+    # expands to a +-15 s/km range automatically.
     pace_min_seconds_per_km: float | None = None
     pace_max_seconds_per_km: float | None = None
+    pace_seconds_per_km: float | None = None
 
 
 class SegmentInput(BaseModel):
@@ -57,6 +63,32 @@ class WorkoutInput(BaseModel):
                     raise ValueError("duration steps require duration_seconds")
                 if step.kind == "distance" and not step.distance_meters:
                     raise ValueError("distance steps require distance_meters")
+                if step.kind == "reps" and not step.reps:
+                    raise ValueError("reps steps require reps")
+                if step.kind == "reps" and self.sport != "strength":
+                    raise ValueError("reps steps require sport 'strength'")
+                if self.sport == "strength":
+                    is_rest = (step.intensity or "").lower() in ("rest", "recovery")
+                    if not is_rest and step.kind in ("reps", "duration"):
+                        if not (step.movement or "").strip():
+                            raise ValueError(
+                                "strength exercise steps require a movement name"
+                            )
+                if step.pace_seconds_per_km is not None:
+                    if (
+                        step.pace_min_seconds_per_km is not None
+                        or step.pace_max_seconds_per_km is not None
+                    ):
+                        raise ValueError(
+                            "give either pace_seconds_per_km or the "
+                            "pace_min/max range, not both"
+                        )
+                    if step.pace_seconds_per_km <= 0:
+                        raise ValueError("pace_seconds_per_km must be positive")
+                    step.pace_min_seconds_per_km = max(
+                        1.0, step.pace_seconds_per_km - 15
+                    )
+                    step.pace_max_seconds_per_km = step.pace_seconds_per_km + 15
                 pace_min, pace_max = (
                     step.pace_min_seconds_per_km,
                     step.pace_max_seconds_per_km,
@@ -167,15 +199,73 @@ def _garmin_sport_type(sport: str) -> dict[str, Any]:
     return {"sportTypeId": int(sport_id), "sportTypeKey": key}
 
 
-def _garmin_step(step: StepInput, order: int):
+def _garmin_exercise(movement: str) -> tuple[str, str]:
+    """Map a free-text movement to a Garmin (category, exerciseName)."""
+    from garminconnect.exercises import EXERCISES
+
+    def squash(text: str) -> str:
+        return "".join(ch for ch in text.lower() if ch.isalnum())
+
+    key = squash(movement or "")
+    if key:
+        for entry in EXERCISES:
+            for cand in (entry.get("display_name"), entry.get("name")):
+                if cand and squash(cand) == key:
+                    return entry["category"], entry["exercise"]
+        partial = []
+        for e in EXERCISES:
+            disp = squash(e.get("display_name") or "")
+            if not disp:
+                continue
+            if key in disp or disp in key:
+                short, long_ = sorted((key, disp), key=len)
+                if len(short) >= 4:
+                    partial.append((len(short) / len(long_), e))
+        if partial:
+            partial.sort(key=lambda t: (-t[0], len(t[1].get("display_name") or "")))
+            best = partial[0][1]
+            return best["category"], best["exercise"]
+    return "UNKNOWN", ""
+
+
+def _garmin_step(step: StepInput, order: int, *, strength: bool = False):
     from garminconnect.workout import (
         ExecutableStep,
         create_cooldown_step,
         create_distance_interval_step,
         create_interval_step,
         create_recovery_step,
+        create_strength_exercise_step,
+        create_strength_rest_step,
+        create_strength_timed_step,
         create_warmup_step,
     )
+
+    if strength:
+        intensity = (step.intensity or "").lower()
+        if step.kind == "duration" and intensity in ("recovery", "rest"):
+            return create_strength_rest_step(
+                float(step.duration_seconds or 0), order
+            )
+        if step.kind == "reps":
+            category, exercise = _garmin_exercise(step.movement or "")
+            return create_strength_exercise_step(
+                category,
+                order,
+                int(step.reps or 0),
+                exercise_name=exercise,
+                description=step.movement,
+            )
+        if step.kind == "duration":
+            category, exercise = _garmin_exercise(step.movement or "")
+            return create_strength_timed_step(
+                category,
+                order,
+                float(step.duration_seconds or 0),
+                exercise_name=exercise,
+                description=step.movement,
+            )
+        # distance/lap/open inside strength fall through to generic steps.
 
     if step.kind == "distance":
         built = create_distance_interval_step(float(step.distance_meters or 0), order)
@@ -214,6 +304,8 @@ def _garmin_step(step: StepInput, order: int):
         }
         built.targetValueOne = 1000.0 / float(step.pace_min_seconds_per_km)
         built.targetValueTwo = 1000.0 / float(step.pace_max_seconds_per_km)
+    if step.movement:
+        built.description = step.movement
     return built
 
 
@@ -255,7 +347,7 @@ def canonical_to_garmin(w: WorkoutInput) -> dict[str, Any]:
             next_order += 1
         steps = []
         for st in seg.steps:
-            steps.append(_garmin_step(st, next_order))
+            steps.append(_garmin_step(st, next_order, strength=w.sport == "strength"))
             next_order += 1
         if group_order is not None:
             steps = [create_repeat_group(seg.repeat, steps, group_order)]
@@ -367,12 +459,23 @@ def garmin_to_canonical(native: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {"intensity": intensity}
         if "distance" in end_key:
             out.update(kind="distance", distance_meters=value)
+        elif "rep" in end_key:
+            try:
+                out.update(kind="reps", reps=int(float(value)))
+            except (TypeError, ValueError):
+                out.update(kind="reps", reps=value)
         elif "lap" in end_key:
             out.update(kind="lap")
         elif value is not None:
             out.update(kind="duration", duration_seconds=value)
         else:
             out.update(kind="open")
+        if step.get("category"):
+            movement = step.get("description")
+            if not movement:
+                raw = step.get("exerciseName") or step.get("category") or ""
+                movement = str(raw).replace("_", " ").title()
+            out["movement"] = movement
         target = step.get("targetType") or {}
         if isinstance(target, dict) and target.get("workoutTargetTypeKey") == "pace.zone":
             v1, v2 = step.get("targetValueOne"), step.get("targetValueTwo")
@@ -390,15 +493,28 @@ def garmin_to_canonical(native: dict[str, Any]) -> dict[str, Any]:
     )
     for seg in raw_segments:
         raw_steps = seg.get("workoutSteps") or []
-        repeat = 1
-        steps: list[dict[str, Any]] = []
+        buffer: list[dict[str, Any]] = []
+
+        def _flush() -> None:
+            if buffer:
+                segments.append({"name": None, "repeat": 1, "steps": list(buffer)})
+                buffer.clear()
+
         for step in raw_steps:
             if isinstance(step, dict) and step.get("type") == "RepeatGroupDTO":
-                repeat = int(step.get("numberOfIterations") or 1)
-                steps.extend(parse_step(s) for s in (step.get("workoutSteps") or []))
+                _flush()
+                segments.append(
+                    {
+                        "name": None,
+                        "repeat": int(step.get("numberOfIterations") or 1),
+                        "steps": [
+                            parse_step(s) for s in (step.get("workoutSteps") or [])
+                        ],
+                    }
+                )
             elif isinstance(step, dict):
-                steps.append(parse_step(step))
-        segments.append({"name": None, "repeat": repeat, "steps": steps})
+                buffer.append(parse_step(step))
+        _flush()
 
     return {
         "name": native.get("workoutName") or native.get("name") or "Untitled workout",
