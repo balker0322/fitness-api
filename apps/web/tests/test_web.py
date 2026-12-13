@@ -47,7 +47,7 @@ class FakeCorosProvider:
         return {"userId": "u1", "email": "a@b.c", "accessToken": "secret"}
 
     async def list_activities(self, page=1, size=20, **kwargs):
-        return {"dataList": [{"labelId": "act1", "sportType": 1, "startTimeLocal": "2026-12-01 07:00:00"}]}
+        return {"dataList": [{"labelId": "act1", "sportType": 100, "startTimeLocal": "2026-12-01 07:00:00"}]}
 
     async def list_workouts(self, **kwargs):
         if self.auth_error:
@@ -581,5 +581,6 @@ def test_oauth_only_coros_serves_workouts_and_activities(client, monkeypatch):
     # so an OAuth-only COROS connection serves them without REST creds.
     activities = mcp_tool(client, token, "list_activities")
     assert activities["count"] == 1
+    assert activities["activities"][0]["sport"] == "running"
     profile = mcp_tool(client, token, "get_profile")
     assert "profile" in profile

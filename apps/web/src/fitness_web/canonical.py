@@ -95,6 +95,36 @@ def canonical_sport_from_coros_code(code: Any) -> str:
         return text if text in COROS_SPORT_CODES else "other"
 
 
+# COROS activity-record sportType codes (Training Hub REST / MCP
+# querySportRecords) — a different namespace from the MCP workout
+# course codes above (100=run here, vs 1=running there).
+COROS_ACTIVITY_CODE_SPORTS = {
+    100: "running",
+    101: "running",
+    102: "trail_running",
+    103: "running",
+    104: "hiking",
+    105: "hiking",
+    200: "cycling",
+    201: "cycling",
+    202: "cycling",
+    203: "cycling",
+    204: "cycling",
+    205: "cycling",
+    299: "cycling",
+    300: "swimming",
+    301: "swimming",
+    402: "strength",
+}
+
+
+def canonical_sport_from_coros_activity_code(code: Any) -> str:
+    try:
+        return COROS_ACTIVITY_CODE_SPORTS.get(int(code), "other")  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "other"
+
+
 # -- canonical -> Garmin ------------------------------------------------------------
 
 

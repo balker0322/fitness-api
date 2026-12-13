@@ -1072,25 +1072,52 @@ async def _s3_put(
 # Samples validated against the live server 2026-12-13.
 
 
+def _unescape_mcp_text(text: str) -> str:
+    """Undo COROS MCP's double-encoded text payloads.
+
+    The live server returns text content as a JSON-encoded string
+    literal (surrounding quotes, literal ``\\n`` sequences) instead of
+    a plain string, so line-based parsing needs the escapes resolved
+    first. Plain texts pass through unchanged.
+    """
+    t = text.strip()
+    if len(t) >= 2 and t.startswith('"') and t.endswith('"'):
+        try:
+            decoded = json.loads(t)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass
+    if "\\n" in t:
+        return (
+            t.replace("\\r\\n", "\n")
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace('\\"', '"')
+            .replace("\\\\", "\\")
+        )
+    return t
+
+
 def _mcp_result_text(result: Any) -> str:
     if isinstance(result, str):
-        return result
+        return _unescape_mcp_text(result)
     if isinstance(result, dict):
         sc = result.get("structuredContent")
         if isinstance(sc, str):
-            return sc
+            return _unescape_mcp_text(sc)
         if isinstance(sc, (dict, list)):
             return json.dumps(sc)
         parts: list[str] = []
         for item in result.get("content") or []:
             if isinstance(item, dict) and item.get("text"):
-                parts.append(str(item["text"]))
+                parts.append(_unescape_mcp_text(str(item["text"])))
             elif isinstance(item, str):
-                parts.append(item)
+                parts.append(_unescape_mcp_text(item))
         if parts:
             return "\n".join(parts)
         if result.get("text"):
-            return str(result["text"])
+            return _unescape_mcp_text(str(result["text"]))
     return ""
 
 
@@ -1234,7 +1261,7 @@ def _parse_activity_detail(text: str, label_id: str, sport_code: int) -> dict[st
     kv = _parse_kv_lines(text)
     title = ""
     for raw in text.splitlines():
-        if raw.strip() and set(raw.strip()) > {"="}:
+        if raw.strip() and raw.strip().strip("="):
             title = raw.strip()
             break
     sport_name = re.sub(r"^[^\w]+", "", title).replace("Activity Details", "").strip() or None

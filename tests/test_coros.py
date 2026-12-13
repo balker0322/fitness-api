@@ -1,6 +1,7 @@
 """COROS provider regression tests (mock mode, new + legacy paths)."""
 
 import asyncio
+import json
 
 from fastapi.testclient import TestClient
 
@@ -299,3 +300,35 @@ def test_mcp_summaries_schedule_and_fit_url(monkeypatch):
     assert schedule["scheduleList"][0]["planId"] == "474540124024258775"
     url = asyncio.run(provider.get_activity_download_url("111111111111111111", "fit", "100"))
     assert url.endswith(".fit")
+
+
+def test_mcp_double_encoded_text_is_unescaped(monkeypatch):
+    # The live COROS MCP server double-encodes text content (a JSON
+    # string literal with \n escapes); parsers must resolve that first.
+    records = (
+        "Sport Records — 2026-12-07 to 2026-12-13 (1 records)\n"
+        "========================\n\n"
+        "1. Outdoor Run — 2026-12-12\n"
+        "   Duration: 23:05 | Distance: 2.90 km\n"
+        "   Average Pace: 7:58 /km | Avg HR: 130 bpm | Calories: 205 kcal\n"
+        "   LabelId: 111111111111111111 | SportType: 100"
+    )
+    load = (
+        "Training Load Assessment\n========================\n\n"
+        "2026-12-13\nComment: Decreasing\nShort-Term Load: 11\n"
+        "Long-Term Load: 33\nLoad Ratio: 0.33"
+    )
+    _fake_mcp(
+        monkeypatch,
+        {
+            "querySportRecords": json.dumps(records),
+            "queryTrainingLoadAssessment": json.dumps(load),
+        },
+    )
+    provider = _mcp_provider()
+    acts = asyncio.run(provider.list_activities(page=1, size=20))
+    assert acts["dataList"][0]["name"] == "Outdoor Run"
+    assert acts["dataList"][0]["startTimeLocal"] == "2026-12-12"
+    summaries = asyncio.run(provider.get_summaries("2026-12-07", "2026-12-13"))
+    assert summaries["dayList"][0]["happenDay"] == 20261213
+    assert summaries["dayList"][0]["shortTermLoad"] == 11.0

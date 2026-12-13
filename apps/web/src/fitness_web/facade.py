@@ -18,6 +18,7 @@ from fitness_api.errors import ProviderAuthError
 
 from fitness_web.canonical import (
     WorkoutInput,
+    canonical_sport_from_coros_activity_code,
     canonical_sport_from_coros_code,
     canonical_sport_from_garmin_key,
     coros_to_canonical,
@@ -335,7 +336,7 @@ class FitnessFacade:
             sport = canonical_sport_from_garmin_key(sport_raw.get("sportTypeKey"))
         elif isinstance(sport_raw, (int, float)):
             sport_native = str(int(sport_raw))
-            sport = canonical_sport_from_coros_code(sport_raw)
+            sport = canonical_sport_from_coros_activity_code(sport_raw)
         else:
             sport = canonical_sport_from_garmin_key(sport_raw)
         return {
