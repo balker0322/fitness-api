@@ -61,6 +61,30 @@ Data persists in the `web-data` Docker volume (SQLite by default).
 For a public deployment, terminate TLS in front of the app (reverse
 proxy) and set `MINK_WEB_PUBLIC_BASE_URL` accordingly.
 
+### Updating an existing server
+
+Existing Docker Compose installs do not update automatically. From the
+server's Git checkout, pull the latest code and rebuild the image:
+
+```bash
+cd mink
+git pull --ff-only origin main
+docker compose up -d --build
+curl -fsS http://127.0.0.1:18001/healthz
+```
+
+The `--build` step is required: `git pull` alone does not change the
+running container, and `docker compose restart` alone reuses the old
+image. Keep the existing `.env` file — especially
+`MINK_WEB_SECRET_KEY` — unchanged. Application data in the
+`web-data` Docker volume is preserved by this update; do not use
+`docker compose down -v` unless you intend to wipe it.
+
+If you host mink for other users, only the server operator needs to
+run the update. Users should then refresh the web app and
+reconnect/refresh their MCP client so it reloads the updated tool
+list.
+
 ## MCP server
 
 Settings → **Generate token** gives you a personal endpoint:
