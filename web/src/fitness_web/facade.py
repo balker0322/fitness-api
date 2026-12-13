@@ -24,6 +24,8 @@ from fitness_web.canonical import (
     canonical_sport_from_coros_activity_code,
     canonical_sport_from_coros_code,
     canonical_sport_from_garmin_key,
+    canonical_to_coros_rest,
+    coros_rest_to_canonical,
     coros_to_canonical,
     garmin_to_canonical,
     translate_create,
@@ -137,6 +139,18 @@ def _find_course(obj: Any) -> dict[str, Any] | None:
                     return inner
     for node in _walk(obj):
         if isinstance(node, dict) and "workoutName" in node:
+            return node
+    return None
+
+
+def _find_rest_entry(obj: Any, id_in_plan: str) -> dict[str, Any] | None:
+    """Find a REST schedule program entry by idInPlan."""
+    for node in _walk(obj):
+        if (
+            isinstance(node, dict)
+            and str(node.get("idInPlan") or "") == str(id_in_plan)
+            and node.get("sportType") is not None
+        ):
             return node
     return None
 
@@ -333,6 +347,16 @@ class FitnessFacade:
                 "No fitness provider is connected. Connect one in the web app first."
             )
         return names
+
+    def _coros_has_rest_creds(self) -> bool:
+        conn = get_connection(self.session, self.user.id, "coros")
+        if conn is None:
+            return False
+        try:
+            creds = decrypt_creds(self.settings, conn)
+        except Exception:
+            return False
+        return bool(creds.get("access_token") or creds.get("password"))
 
     def _is_authorized(self, conn: ProviderConnection) -> bool:
         if conn.provider == "coros":
@@ -966,6 +990,8 @@ class FitnessFacade:
     ) -> dict[str, Any]:
         """Create a custom workout directly on a calendar date."""
         provider_name = self._selected_write_provider(provider)
+        if provider_name == "coros" and workout.sport == "strength":
+            return await self._create_coros_strength_scheduled(workout, date)
         try:
             native = translate_create(provider_name, workout)
         except ValueError as exc:
@@ -1000,6 +1026,67 @@ class FitnessFacade:
             "workout": workout.model_dump(),
         }
 
+    async def _create_coros_strength_scheduled(
+        self, workout: WorkoutInput, date: str
+    ) -> dict[str, Any]:
+        """COROS strength via Training Hub REST (MCP cannot express it).
+
+        Creates the program, then assigns it to the calendar date.
+        Requires email/password (REST) credentials; any existing MCP
+        browser authorization is untouched.
+        """
+        if not self._coros_has_rest_creds():
+            raise FacadeAuthRequired(
+                "COROS strength workouts need email/password sign-in "
+                "(Training Hub REST): connect COROS with email/password "
+                "on the Accounts page in the web app. Running, cycling "
+                "and trail workouts use MCP browser authorization."
+            )
+        compact = date.replace("-", "")
+
+        async def _create(p: Any) -> int:
+            if not p.logged_in and p.settings.email and p.settings.password:
+                await p.login(p.settings.email, p.settings.password, p.settings.region)
+            catalogue = await p.list_exercise_catalogue(4)
+            try:
+                payload = canonical_to_coros_rest(workout, catalogue)
+            except ValueError as exc:
+                raise FacadeError(str(exc)) from exc
+            program_id = await p.add_program(payload)
+            program = await p.fetch_program(program_id)
+            if program is None:
+                program = {**payload, "id": program_id}
+            sched = await p.get_training_schedule(compact, compact)
+            try:
+                id_in_plan = int(sched.get("maxIdInPlan", 0)) + 1
+            except (TypeError, ValueError, AttributeError):
+                id_in_plan = 1
+            program = copy.deepcopy(program)
+            program["idInPlan"] = id_in_plan
+            await p.schedule_update(
+                {
+                    "entities": [
+                        {
+                            "happenDay": compact,
+                            "idInPlan": id_in_plan,
+                            "sortNoInSchedule": 1,
+                        }
+                    ],
+                    "programs": [program],
+                    "versionObjects": [{"id": id_in_plan, "status": 1}],
+                    "pbVersion": 2,
+                }
+            )
+            return id_in_plan
+
+        id_in_plan = await self._execute("coros", _create)
+        return {
+            "id": self._opaque("coros", f"schedule:{date}:{id_in_plan}"),
+            "date": date,
+            "scheduledDate": date,
+            "workout": workout.model_dump(),
+        }
+
     async def get_scheduled_workout(
         self, opaque_id: str, provider: str | None = None
     ) -> dict[str, Any]:
@@ -1011,12 +1098,30 @@ class FitnessFacade:
             id_in_plan = str(refs.get("id_in_plan") or "")
             if not id_in_plan.isdigit():
                 raise FacadeNotFound("Scheduled workout not found.")
-            result = await self._execute(
-                provider_name,
-                lambda p: p.get_scheduled_workout(refs["date"], id_in_plan),
-            )
-            course = _find_course(result) or {}
-            canonical = coros_to_canonical(course)
+            canonical = None
+            if self._coros_has_rest_creds():
+                # REST entries carry full strength exercises; MCP detail
+                # has no sections for sportType 4. Fall back to MCP for
+                # non-strength (or when REST is unavailable).
+                try:
+                    sched = await self._execute(
+                        provider_name,
+                        lambda p: p.get_training_schedule(
+                            refs["date"], refs["date"]
+                        ),
+                    )
+                    entry = _find_rest_entry(sched, id_in_plan)
+                    if entry is not None and int(entry.get("sportType") or 0) == 4:
+                        canonical = coros_rest_to_canonical(entry)
+                except Exception:
+                    canonical = None
+            if canonical is None:
+                result = await self._execute(
+                    provider_name,
+                    lambda p: p.get_scheduled_workout(refs["date"], id_in_plan),
+                )
+                course = _find_course(result) or {}
+                canonical = coros_to_canonical(course)
             if str(canonical.get("name") or "").startswith(
                 (DELETED_MARKER, SCHEDULED_DELETED_PREFIX)
             ):
@@ -1096,6 +1201,32 @@ class FitnessFacade:
         if native_id in self._tombstone_ids(provider_name):
             return {"id": opaque_id, "date": refs.get("date"), "deleted": True}
         if provider_name == "coros":
+            # REST strength entries can be truly removed upstream.
+            _rest_id = str(refs.get("id_in_plan") or "")
+            if self._coros_has_rest_creds() and _rest_id.isdigit() and refs.get("date"):
+                try:
+                    _entry = await self._execute(
+                        provider_name,
+                        lambda p: p.find_schedule_entry(refs["date"], _rest_id),
+                    )
+                except Exception:
+                    _entry = None
+                if _entry is not None and int(_entry.get("sportType") or 0) == 4:
+                    removed = await self._execute(
+                        provider_name,
+                        lambda p: p.remove_scheduled_workout_rest(
+                            refs["date"], _rest_id
+                        ),
+                    )
+                    if removed:
+                        self._add_tombstone(
+                            provider_name, native_id, _entry.get("name")
+                        )
+                        return {
+                            "id": opaque_id,
+                            "date": refs.get("date"),
+                            "deleted": True,
+                        }
             # COROS has no scheduled-delete upstream tool. Best-effort
             # rename the occurrence upstream with a DELETED prefix so
             # it is obvious on the watch/COROS app that it is slated

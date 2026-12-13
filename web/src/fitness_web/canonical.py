@@ -384,7 +384,9 @@ def canonical_to_coros(w: WorkoutInput) -> dict[str, Any]:
         raise ValueError(
             "COROS cannot create strength workouts via MCP (sport "
             "type 4 is not expressible in the COROS course schema). "
-            "Create strength workouts on Garmin instead."
+            "Strength on COROS is written via the Training Hub REST "
+            "path instead (facade create_scheduled_workout) when "
+            "email/password credentials are connected."
         )
     if w.sport not in COROS_SPORT_CODES or COROS_SPORT_CODES[w.sport] not in (1, 2, 5):
         raise ValueError(
@@ -427,6 +429,202 @@ def canonical_to_coros(w: WorkoutInput) -> dict[str, Any]:
         "courseDescription": w.description or w.name,
         "sportType": COROS_SPORT_CODES[w.sport],
         "sections": sections,
+    }
+
+
+# -- COROS Training Hub REST strength ------------------------------------
+# COROS strength workouts are catalogue-exercise programs:
+# {name, sportType: 4, exercises: [{originId (catalogue id), sets,
+# targetType (2=timed seconds, 3=reps), targetValue, restType/restValue
+# (between sets), sortNo}]}. Canonical free-text movements are matched
+# to catalogue entries by their sid (sid_strength_<movement...>).
+
+_COROS_SID_PREFIX = "sid_strength_"
+
+
+def _singular_token(token: str) -> str:
+    if token.endswith("ies") and len(token) > 3:
+        return token[:-3] + "y"
+    if token.endswith("ss") or token.endswith("us"):
+        return token
+    if token.endswith("s") and len(token) >= 3:
+        return token[:-1]
+    return token
+
+
+def _movement_tokens(text: str) -> set[str]:
+    import re
+
+    return {_singular_token(t) for t in re.findall(r"[a-z0-9]+", str(text).lower())}
+
+
+def _coros_sid_suffix(overview: Any) -> str:
+    text = str(overview or "")
+    return text[len(_COROS_SID_PREFIX):] if text.startswith(_COROS_SID_PREFIX) else text
+
+
+def _coros_movement_display(overview: Any) -> str:
+    words = _coros_sid_suffix(overview).replace("_", " ").split()
+    if not words:
+        return str(overview or "Exercise")
+    words[-1] = _singular_token(words[-1])
+    return " ".join(w.capitalize() for w in words)
+
+
+def _match_coros_catalogue(movement: str, catalogue: list[dict[str, Any]]) -> dict[str, Any] | None:
+    import re
+
+    wanted = _movement_tokens(movement)
+    if not wanted:
+        return None
+    # Squashed forms let "pushup" match sid_strength_push_ups.
+    wanted_squash = "".join(_singular_token(t) for t in re.findall(r"[a-z0-9]+", str(movement).lower()))
+    best: dict[str, Any] | None = None
+    best_key: tuple[Any, ...] | None = None
+    for idx, entry in enumerate(catalogue):
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        have = _movement_tokens(_coros_sid_suffix(entry.get("overview")))
+        have_squash = "".join(
+            _singular_token(t)
+            for t in re.findall(r"[a-z0-9]+", _coros_sid_suffix(entry.get("overview")).lower())
+        )
+        if wanted == have:
+            tier = 0
+        elif wanted_squash and wanted_squash == have_squash:
+            tier = 1
+        elif wanted <= have:
+            tier = 2
+        elif wanted & have:
+            tier = 3
+        else:
+            continue
+        key = (tier, len(have - wanted), -len(wanted & have), len(have), idx)
+        if best_key is None or key < best_key:
+            best, best_key = entry, key
+    return best
+
+
+def canonical_to_coros_rest(w: WorkoutInput, catalogue: list[dict[str, Any]]) -> dict[str, Any]:
+    """Translate strength to a COROS Training Hub REST program payload.
+
+    Segment repeat -> exercise sets. A rest step following an exercise
+    becomes that exercise's between-set rest. Timed steps use
+    targetType 2 (seconds), reps steps targetType 3. Movements are
+    matched to the COROS exercise catalogue by sid; an unmatched
+    movement is a hard error (no silent mistagging).
+    """
+    if w.sport != "strength":
+        raise ValueError("canonical_to_coros_rest only supports strength workouts.")
+    exercises: list[dict[str, Any]] = []
+    for seg in w.segments:
+        last_ex: dict[str, Any] | None = None
+        for st in seg.steps:
+            if st.kind == "duration" and st.intensity in ("rest", "recovery"):
+                # Between-set rest for the preceding exercise.
+                if last_ex is not None:
+                    last_ex["restType"] = 1
+                    last_ex["restValue"] = int(st.duration_seconds or 0)
+                continue
+            if not st.movement:
+                raise ValueError(
+                    "COROS strength steps need a movement (e.g. 'Squat', "
+                    "'Push Up', 'Plank') or a rest step."
+                )
+            if st.kind not in ("reps", "duration"):
+                raise ValueError(
+                    f"COROS strength step '{st.movement}' must be kind "
+                    "'reps' or 'duration' (got '{st.kind}')."
+                )
+            match = _match_coros_catalogue(st.movement, catalogue)
+            if match is None:
+                raise ValueError(
+                    f"No COROS catalogue exercise matches movement "
+                    f"'{st.movement}'. COROS strength needs a known "
+                    "exercise name (e.g. Squat, Push Up, Plank, Deadlift)."
+                )
+            ex = dict(match)
+            ex["originId"] = str(match.get("id"))
+            ex.pop("id", None)
+            ex.pop("programId", None)
+            ex["sets"] = max(int(seg.repeat or 1), 1)
+            if st.kind == "reps":
+                ex["targetType"] = 3
+                ex["targetValue"] = int(st.reps or 0)
+            else:
+                ex["targetType"] = 2
+                ex["targetValue"] = int(st.duration_seconds or 0)
+            ex["restType"] = 3
+            ex["restValue"] = 0
+            # Guide-only: no catalogue default weight targets.
+            ex["intensityCustom"] = 0
+            ex["intensityValue"] = 0
+            ex["intensityValueExtend"] = 0
+            ex["isGroup"] = False
+            ex["groupId"] = "0"
+            ex["sortNo"] = (len(exercises) + 1) << 24
+            exercises.append(ex)
+            last_ex = ex
+    if not exercises:
+        raise ValueError("COROS strength workout has no exercise steps.")
+    return {
+        "name": w.name,
+        "overview": w.description or "",
+        "sportType": 4,
+        "exercises": exercises,
+        "exerciseNum": len(exercises),
+        "duration": 0,
+        "distance": 0,
+    }
+
+
+def coros_rest_to_canonical(entry: dict[str, Any]) -> dict[str, Any]:
+    """REST strength schedule entry -> canonical workout dict.
+
+    Exercises are grouped into segments by consecutive equal sets
+    (segment repeat = sets); a between-set rest becomes a rest step
+    after its exercise.
+    """
+    groups: list[tuple[int, list[dict[str, Any]]]] = []
+    for ex in entry.get("exercises") or []:
+        if not isinstance(ex, dict):
+            continue
+        sets = max(int(ex.get("sets") or 1), 1)
+        if groups and groups[-1][0] == sets:
+            groups[-1][1].append(ex)
+        else:
+            groups.append((sets, [ex]))
+    segments: list[dict[str, Any]] = []
+    for sets, items in groups:
+        steps: list[dict[str, Any]] = []
+        for ex in items:
+            movement = _coros_movement_display(ex.get("overview"))
+            if int(ex.get("targetType") or 0) == 3:
+                steps.append(
+                    {"kind": "reps", "movement": movement, "reps": int(ex.get("targetValue") or 0)}
+                )
+            else:
+                steps.append(
+                    {
+                        "kind": "duration",
+                        "movement": movement,
+                        "duration_seconds": float(ex.get("targetValue") or 0),
+                    }
+                )
+            if int(ex.get("restType") or 0) == 1 and int(ex.get("restValue") or 0) > 0:
+                steps.append(
+                    {
+                        "kind": "duration",
+                        "duration_seconds": float(ex.get("restValue") or 0),
+                        "intensity": "rest",
+                    }
+                )
+        segments.append({"repeat": sets, "steps": steps})
+    return {
+        "name": entry.get("name") or "",
+        "description": entry.get("overview") or "",
+        "sport": "strength",
+        "segments": segments or [{"repeat": 1, "steps": []}],
     }
 
 

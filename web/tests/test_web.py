@@ -18,7 +18,9 @@ from fitness_web.app import create_app
 from fitness_web.canonical import (
     WorkoutInput,
     canonical_to_coros,
+    canonical_to_coros_rest,
     canonical_to_garmin,
+    coros_rest_to_canonical,
     coros_to_canonical,
     garmin_to_canonical,
 )
@@ -1606,3 +1608,83 @@ def test_data_workout_crud_endpoints(client):
     # Invalid workout payloads are rejected with 422, not a 500.
     bad = client.post("/api/data/workouts", json={"name": "Nope", "sport": "running", "segments": []})
     assert bad.status_code == 422
+
+
+# -- COROS REST strength ---------------------------------------------------
+
+_FAKE_CATALOGUE = [
+    {"id": "111", "overview": "sid_strength_power_squats", "name": "T1117", "intensityType": 1, "intensityValue": 20000},
+    {"id": "222", "overview": "sid_strength_push_ups", "name": "T1004", "intensityType": 1, "intensityValue": 0},
+    {"id": "333", "overview": "sid_strength_planks", "name": "T1010", "intensityType": 1, "intensityValue": 0},
+    {"id": "444", "overview": "sid_strength_squats", "name": "T1099", "intensityType": 1, "intensityValue": 0},
+]
+
+
+def test_canonical_coros_rest_strength_payload():
+    payload = canonical_to_coros_rest(_strength_workout(), _FAKE_CATALOGUE)
+    assert payload["sportType"] == 4
+    assert payload["name"] == "Strength Day"
+    assert payload["exerciseNum"] == 3
+    squat, pushup, plank = payload["exercises"]
+    # Exact sid match ("squats") beats "power squats" for movement "Squat".
+    assert squat["originId"] == "444"
+    assert squat["sets"] == 3 and squat["targetType"] == 3 and squat["targetValue"] == 12
+    assert squat["restType"] == 3 and squat["restValue"] == 0
+    assert squat["intensityValue"] == 0  # catalogue default weight stripped
+    assert squat["sortNo"] == 1 << 24
+    # "pushup" (squashed) matches push_ups; the following rest step
+    # becomes its between-set rest.
+    assert pushup["originId"] == "222"
+    assert pushup["targetType"] == 3 and pushup["targetValue"] == 10
+    assert pushup["restType"] == 1 and pushup["restValue"] == 60
+    assert pushup["sortNo"] == 2 << 24
+    # Timed movement in a non-repeated segment.
+    assert plank["originId"] == "333"
+    assert plank["sets"] == 1 and plank["targetType"] == 2 and plank["targetValue"] == 45
+
+
+def test_canonical_coros_rest_unknown_movement_raises():
+    w = WorkoutInput(
+        name="Mystery",
+        sport="strength",
+        segments=[
+            {"steps": [{"kind": "reps", "reps": 8, "movement": "Zorblax Press"}]}
+        ],
+    )
+    with pytest.raises(ValueError, match="No COROS catalogue exercise matches"):
+        canonical_to_coros_rest(w, _FAKE_CATALOGUE)
+
+
+def test_coros_rest_to_canonical_roundtrip():
+    entry = {
+        "name": "Probe Strength COROS",
+        "sportType": 4,
+        "exercises": [
+            {
+                "overview": "sid_strength_power_squats",
+                "sets": 4,
+                "targetType": 3,
+                "targetValue": 10,
+                "restType": 1,
+                "restValue": 30,
+            },
+            {
+                "overview": "sid_strength_planks",
+                "sets": 1,
+                "targetType": 2,
+                "targetValue": 45,
+                "restType": 3,
+                "restValue": 0,
+            },
+        ],
+    }
+    canonical = coros_rest_to_canonical(entry)
+    assert canonical["sport"] == "strength"
+    assert len(canonical["segments"]) == 2
+    first, second = canonical["segments"]
+    assert first["repeat"] == 4
+    assert first["steps"][0] == {"kind": "reps", "movement": "Power Squat", "reps": 10}
+    assert first["steps"][1]["intensity"] == "rest"
+    assert first["steps"][1]["duration_seconds"] == 30
+    assert second["steps"][0]["movement"] == "Plank"
+    assert second["steps"][0]["duration_seconds"] == 45

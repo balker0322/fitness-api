@@ -213,9 +213,17 @@ def build_mcp_server() -> FastMCP:
         [{"kind": "reps", "reps": 12, "movement": "Squat"},
         {"kind": "reps", "reps": 10, "movement": "Push Up"},
         {"kind": "duration", "duration_seconds": 60, "intensity":
-        "rest"}]}. COROS cannot create strength workouts via MCP
-        (sport type 4 is not expressible in its course schema) —
-        use Garmin for strength.
+        "rest"}]}. On COROS, strength cannot be expressed via MCP
+        (sport type 4), so scheduled strength is written via the
+        Training Hub REST path instead — this needs COROS
+        email/password connected (Accounts page); browser MCP
+        authorization alone is not enough. COROS maps each movement
+        to its exercise catalogue by name (Squat, Push Up, Plank,
+        Deadlift, ...): segment repeat becomes sets, a rest step
+        after an exercise becomes its between-set rest, timed steps
+        get duration targets and reps steps get rep targets. An
+        unmatched movement name fails with a clear error. Updates to
+        a COROS strength workout are delete + create.
         Sport: running,
         cycling, trail_running, swimming, strength, walking, hiking,
         or other (COROS supports running/cycling/trail_running).

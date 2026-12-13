@@ -36,6 +36,7 @@ from fitness_api.errors import (
     CorosApiError,
     CorosAuthError,
     CorosHttpError,
+    ProviderAuthError,
     ProviderNotSupportedError,
 )
 from fitness_api.providers.coros.mcp import CorosMcpClient, McpError
@@ -345,8 +346,24 @@ class CorosProvider(FitnessProvider):
             )
 
         if body["result"] != SUCCESS_RESULT:
+            message = body.get("message") or "COROS request failed"
+            lowered = str(message).lower()
+            if any(
+                marker in lowered
+                for marker in (
+                    "access token is invalid",
+                    "access token expired",
+                    "token expired",
+                    "not logged in",
+                    "unauthorized",
+                )
+            ):
+                # Expired/invalid REST tokens are recoverable by
+                # re-login; surface them as auth errors so callers
+                # with stored passwords retry with a fresh token.
+                raise ProviderAuthError(str(message))
             raise CorosApiError(
-                body.get("message") or "COROS request failed",
+                str(message),
                 result=str(body["result"]),
                 api_code=str(body.get("apiCode", "")),
                 tlog_id=str(body.get("tlogId", "")),
@@ -619,6 +636,128 @@ class CorosProvider(FitnessProvider):
             },
         )
         return await self._request("GET", url, headers=self._headers())
+
+    # -- Training Hub REST programs / schedule writes ---------------------
+    # The official MCP cannot express sportType 4 (strength); these
+    # REST endpoints (same accessToken auth as login) can create
+    # strength programs and assign them to the calendar.
+
+    async def list_exercise_catalogue(self, sport_type: int = 4) -> list[dict[str, Any]]:
+        """Exercise catalogue by sport (e.g. 383 strength exercises)."""
+        if self._mock:
+            return []
+        params: dict[str, Any] = {"sportType": str(sport_type)}
+        if self.session.user_id:
+            params["userId"] = self.session.user_id
+        data = await self._request(
+            "GET",
+            self._url("training/exercise/query", params),
+            headers=self._headers(),
+        )
+        return data if isinstance(data, list) else []
+
+    async def add_program(self, payload: dict[str, Any]) -> str:
+        """Create a workout program via REST; returns the new program id."""
+        if self._mock:
+            return "mock-program-id"
+        data = await self._request(
+            "POST",
+            self._url("training/program/add"),
+            headers=self._headers(),
+            json_body=payload,
+        )
+        return str(data)
+
+    async def fetch_program(self, program_id: str) -> dict[str, Any] | None:
+        """Fetch one own program (by id) from the program list."""
+        if self._mock:
+            return None
+        data = await self._request(
+            "POST",
+            self._url("training/program/query"),
+            headers=self._headers(),
+            json_body={},
+        )
+        for item in data if isinstance(data, list) else []:
+            if isinstance(item, dict) and str(item.get("id")) == str(program_id):
+                return item
+        return None
+
+    async def delete_program(self, program_id: str) -> None:
+        """Delete a program from the library via REST."""
+        if self._mock:
+            return
+        await self._request(
+            "POST",
+            self._url("training/program/delete"),
+            headers=self._headers(),
+            json_body=[str(program_id)],
+            expect_data=False,
+        )
+
+    async def schedule_update(self, payload: dict[str, Any]) -> None:
+        """POST training/schedule/update.
+
+        Success responses carry result=0000 with no data field, so
+        expect_data=False (treating that as an error and retrying
+        would create duplicate calendar entries).
+        """
+        if self._mock:
+            return
+        await self._request(
+            "POST",
+            self._url("training/schedule/update"),
+            headers=self._headers(),
+            json_body=payload,
+            expect_data=False,
+        )
+
+    async def find_schedule_entry(
+        self, date: str, id_in_plan: str
+    ) -> dict[str, Any] | None:
+        """Find a scheduled program in the REST schedule by idInPlan."""
+        sched = await self.get_training_schedule(date, date)
+        found: list[dict[str, Any]] = []
+
+        def _walk(o: Any) -> None:
+            if isinstance(o, dict):
+                if str(o.get("idInPlan") or "") == str(id_in_plan) and o.get("sportType") is not None:
+                    found.append(o)
+                for v in o.values():
+                    _walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    _walk(v)
+
+        _walk(sched)
+        return found[0] if found else None
+
+    async def remove_scheduled_workout_rest(
+        self, date: str, id_in_plan: str
+    ) -> bool:
+        """Remove a calendar entry via schedule/update (status=3).
+
+        Returns True when an entry was found and removal posted.
+        """
+        entry = await self.find_schedule_entry(date, id_in_plan)
+        if entry is None:
+            return False
+        await self.schedule_update(
+            {
+                "versionObjects": [
+                    {
+                        "id": str(id_in_plan),
+                        "planProgramId": str(
+                            entry.get("planProgramId") or id_in_plan
+                        ),
+                        "planId": str(entry.get("planId") or ""),
+                        "status": 3,
+                    }
+                ],
+                "pbVersion": 2,
+            }
+        )
+        return True
 
     async def get_private_profile(self) -> dict[str, Any]:
         if self._mock:
