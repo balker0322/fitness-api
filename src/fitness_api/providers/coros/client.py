@@ -800,15 +800,32 @@ class CorosProvider(FitnessProvider):
 
     async def get_summaries(self, start_date: str, end_date: str) -> Any:
         if self._mcp_available():
+            # queryTrainingLoadAssessment only accepts `days` (recent
+            # days ending today) — startDate/endDate args are ignored
+            # by the server. Translate the requested range into a
+            # day count (plus a buffer for timezone skew) and filter
+            # the returned entries to the exact range.
             args: dict[str, Any] = {}
-            if start_date:
-                args["startDate"] = _yyyymmdd(start_date)
-            if end_date:
-                args["endDate"] = _yyyymmdd(end_date)
+            start_iso = end_iso = None
+            try:
+                start_d = datetime.strptime(_yyyymmdd(start_date) or "", "%Y%m%d").date()
+                end_d = datetime.strptime(_yyyymmdd(end_date) or "", "%Y%m%d").date()
+                span = (end_d - start_d).days + 1
+                offset = max((datetime.now(timezone.utc).date() - end_d).days, 0)
+                if span > 0:
+                    args["days"] = span + offset + 1
+                    start_iso, end_iso = start_d.isoformat(), end_d.isoformat()
+            except ValueError:
+                pass
             text = _mcp_result_text(
                 await self._call_workout_tool("queryTrainingLoadAssessment", args)
             )
-            return {"dayList": _parse_training_load(text), "source": "mcp"}
+            entries = _parse_training_load(text)
+            if start_iso and end_iso:
+                entries = [
+                    e for e in entries if start_iso <= (e.get("date") or "") <= end_iso
+                ]
+            return {"dayList": entries, "source": "mcp"}
         return await self.get_analyse(start_date, end_date)
 
     async def get_schedule(self, start_date: str, end_date: str, **kwargs: Any) -> Any:

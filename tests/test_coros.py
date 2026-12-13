@@ -301,6 +301,29 @@ def test_mcp_summaries_schedule_and_fit_url(monkeypatch):
     assert url.endswith(".fit")
 
 
+def test_mcp_summaries_translates_range_to_days(monkeypatch):
+    # queryTrainingLoadAssessment only accepts `days` (the official
+    # schema has no startDate/endDate): the provider must translate
+    # the requested range and filter out-of-range entries.
+    seen: dict = {}
+
+    async def fake_call(self, name, arguments=None, token_override=None):
+        seen[name] = arguments or {}
+        text = (
+            "Training Load Assessment\n========================\n\n"
+            "2026-12-06\nComment: Before\nShort-Term Load: 1\nLong-Term Load: 2\nLoad Ratio: 0.5\n\n"
+            "2026-12-10\nComment: Inside\nShort-Term Load: 3\nLong-Term Load: 4\nLoad Ratio: 0.75\n\n"
+            "2026-12-14\nComment: After\nShort-Term Load: 5\nLong-Term Load: 6\nLoad Ratio: 0.83"
+        )
+        return {"content": [{"type": "text", "text": text}], "isError": False}
+
+    monkeypatch.setattr(CorosMcpClient, "call_tool", fake_call)
+    summaries = asyncio.run(_mcp_provider().get_summaries("2026-12-07", "2026-12-13"))
+    assert "days" in seen["queryTrainingLoadAssessment"]
+    assert "startDate" not in seen["queryTrainingLoadAssessment"]
+    assert [e["date"] for e in summaries["dayList"]] == ["2026-12-10"]
+
+
 def test_mcp_double_encoded_text_is_unescaped(monkeypatch):
     # The live COROS MCP server double-encodes text content (a JSON
     # string literal with \n escapes); parsers must resolve that first.
