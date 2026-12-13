@@ -29,16 +29,16 @@ def test_legacy_status_matches():
     assert r.json()["provider"] == "coros"
 
 
-def test_login_mock_returns_token():
-    r = client.post(f"{P}/auth/login", json={"email": "a@b.c", "password": "secret"})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["loggedIn"] is True
-    assert body["accessToken"] == "mock-access-token"
+def test_credential_routes_removed():
+    # The server accepts no credentials by design: providers are
+    # configured from settings/env, never via HTTP login/token routes.
+    assert client.post(f"{P}/auth/login", json={"email": "a@b.c", "password": "secret"}).status_code == 404
+    assert client.post(f"{P}/auth/token", json={"accessToken": "x"}).status_code == 404
+    assert client.post("/api/providers/garmin/auth/login", json={"email": "a@b.c", "password": "secret"}).status_code == 404
+    assert client.post("/api/providers/garmin/auth/token", json={"accessToken": "x"}).status_code == 404
 
 
 def test_me_strips_access_token():
-    client.post(f"{P}/auth/login", json={"email": "a@b.c", "password": "secret"})
     r = client.get(f"{P}/auth/me")
     assert r.status_code == 200
     assert "accessToken" not in r.json()
@@ -111,16 +111,14 @@ def test_uploads_mock():
     assert r.status_code == 502
 
 
-def test_mcp_mock_routes():
-    r = client.get(f"{P}/mcp/tools")
-    assert r.status_code == 200
-    names = [t["name"] for t in r.json()["tools"]]
-    assert "querySportRecords" in names
-    r = client.post(f"{P}/mcp/call", json={"name": "queryUserInfo", "arguments": {}})
-    assert r.status_code == 200
-    assert r.json()["mock"] is True
-    # Legacy flat MCP path still works.
-    assert client.get("/api/mcp/tools").status_code == 200
+def test_mcp_passthrough_routes_removed():
+    # No raw COROS MCP passthrough on the library server: the official
+    # MCP tools are used internally by the provider only.
+    assert client.get(f"{P}/mcp/tools").status_code == 404
+    assert client.get(f"{P}/mcp/status").status_code == 404
+    assert client.get(f"{P}/mcp/discovery").status_code == 404
+    assert client.post(f"{P}/mcp/call", json={"name": "queryUserInfo", "arguments": {}}).status_code == 404
+    assert client.get("/api/mcp/tools").status_code == 404
 
 
 def test_ui_served():
@@ -130,7 +128,8 @@ def test_ui_served():
 
 
 def test_workouts_mock_crud():
-    names = [t["name"] for t in client.get(f"{P}/mcp/tools").json()["tools"]]
+    tools = asyncio.run(CorosMcpClient(CorosSettings(), mock=True).list_tools())
+    names = [t["name"] for t in tools["tools"]]
     assert "createSingleWorkout" in names
     assert "createScheduledWorkout" in names
 

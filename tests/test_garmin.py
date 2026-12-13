@@ -110,8 +110,9 @@ def test_unsupported_capabilities_return_501():
     )
     assert r.status_code == 501
 
+    # Credential-accepting routes don't exist on any provider.
     r = client.post(f"{P}/auth/token", json={"accessToken": "whatever"})
-    assert r.status_code == 501
+    assert r.status_code == 404
 
 
 def test_delete_activity_mock():

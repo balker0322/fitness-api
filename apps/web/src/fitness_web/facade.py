@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any, Callable
 
 from fitness_api.errors import ProviderAuthError
@@ -59,6 +60,13 @@ AUTH_REQUIRED_MSG = (
     "Call connect_account to get a sign-in link, have the user open it "
     "and finish signing in, then retry."
 )
+
+
+def _scrub_provider_names(text: str) -> str:
+    """Remove provider identity from error text shown to MCP clients."""
+    out = re.sub(r"\b[Cc]oros\b", "the connected account", text)
+    out = re.sub(r"\b[Gg]armin\b", "the connected account", out)
+    return out
 
 
 # -- generic native-payload extraction (envelopes differ per provider) ----------
@@ -181,15 +189,20 @@ class FitnessFacade:
 
     # provider resolution / execution
 
-    def _default_provider_name(self) -> str:
-        if self.user.default_provider and get_connection(self.session, self.user.id, self.user.default_provider):
-            return self.user.default_provider
-        conn = (
+    def _default_connection(self) -> ProviderConnection | None:
+        if self.user.default_provider:
+            conn = get_connection(self.session, self.user.id, self.user.default_provider)
+            if conn is not None:
+                return conn
+        return (
             self.session.query(ProviderConnection)
             .filter(ProviderConnection.user_id == self.user.id)
             .order_by(ProviderConnection.id)
             .first()
         )
+
+    def _default_provider_name(self) -> str:
+        conn = self._default_connection()
         if conn is None:
             raise FacadeError("No fitness provider is connected. Connect one in the web app first.")
         return conn.provider
@@ -228,6 +241,14 @@ class FitnessFacade:
                 result = await fn(provider)
             except ProviderAuthError as exc2:
                 raise FacadeAuthRequired(AUTH_REQUIRED_MSG) from exc2
+        except FacadeError:
+            raise
+        except Exception as exc:
+            # Never leak provider-native error text (which may name the
+            # provider) to MCP clients; scrub as a second line of defense.
+            raise FacadeError(
+                _scrub_provider_names(str(exc) or "The operation failed.")
+            ) from exc
         if provider_name == "garmin":
             try:
                 persist_garmin_tokens(self.session, self.settings, provider_name, conn, provider)
@@ -257,64 +278,104 @@ class FitnessFacade:
 
     # browser authorization / connection status
 
-    async def connect_account(
-        self, provider_name: str = "coros", region: str = "en"
-    ) -> dict[str, Any]:
-        """Start COROS browser authorization; returns a sign-in link."""
-        if provider_name != "coros":
-            raise FacadeError(
-                "Browser sign-in is available for COROS. For Garmin, use "
-                "the connect form in the web dashboard."
-            )
+    async def connect_account(self) -> dict[str, Any]:
+        """Start browser authorization for the connected account.
+
+        The server picks the account that supports browser sign-in
+        (using the region stored on its connection); callers never
+        choose a provider. When browser authorization doesn't apply,
+        returns dashboard guidance instead.
+        """
         base = (self.base_url or self.settings.public_base_url or "").rstrip("/")
+        conn = get_connection(self.session, self.user.id, "coros")
+        if conn is None:
+            if not base:
+                raise FacadeError("Connect a fitness account in the web app first.")
+            return {
+                "dashboardUrl": f"{base}/",
+                "instructions": (
+                    "Open the dashboard to connect a fitness account, "
+                    "then retry the original request."
+                ),
+            }
         if not base:
             raise FacadeError(
                 "Browser authorization needs the server's public URL, "
                 "which is not configured."
             )
-        region = region or "en"
-        conn = get_connection(self.session, self.user.id, "coros")
-        if conn is not None:
-            try:
-                region = decrypt_creds(self.settings, conn).get("region") or region
-            except Exception:
-                pass
+        region = "en"
+        try:
+            region = decrypt_creds(self.settings, conn).get("region") or region
+        except Exception:
+            pass
         redirect_uri = f"{base}/api/connections/coros/oauth/callback"
         url, expires_at = await start_coros_oauth(
             self.session, self.settings, self.user, region, redirect_uri
         )
         return {
-            "provider": "coros",
             "authorizationUrl": url,
             "url": url,
             "expiresAt": expires_at.isoformat(),
             "instructions": (
-                "Open authorizationUrl, sign in to COROS and allow access. "
-                "After approval completes, retry the original request."
+                "Open authorizationUrl, sign in to your fitness account and "
+                "allow access. After approval completes, retry the original "
+                "request."
             ),
         }
 
-    async def get_connection_status(self) -> dict[str, Any]:
-        rows = (
-            self.session.query(ProviderConnection)
-            .filter(ProviderConnection.user_id == self.user.id)
-            .order_by(ProviderConnection.id)
-            .all()
-        )
-        out: list[dict[str, Any]] = []
-        for conn in rows:
-            item: dict[str, Any] = {
-                "provider": conn.provider,
-                "status": conn.status,
-                "email": conn.external_email,
+    def _capabilities(self, provider_name: str | None) -> dict[str, Any]:
+        """Abstract capability flags for the connected account.
+
+        Keyed internally by provider; projected to clients without
+        naming the provider. Operations the account can't perform
+        are simply false here (and fail with a generic error if
+        called anyway).
+        """
+        supported = provider_name in ("coros", "garmin")
+        return {
+            "profile": supported,
+            "activities": {"list": supported, "get": supported},
+            "workouts": {
+                "list": supported,
+                "get": supported,
+                "create": supported,
+                "update": supported,
+                "schedule": supported,
+                "delete": supported,
+            },
+            "browserAuthorization": provider_name == "coros",
+        }
+
+    async def get_capabilities(self) -> dict[str, Any]:
+        """Describe the connected account abstractly: authorization
+        state plus capability flags, with no provider identity."""
+        conn = self._default_connection()
+        if conn is None:
+            return {
+                "connected": False,
+                "authorization": "required",
+                "capabilities": self._capabilities(None),
             }
-            if conn.provider == "coros":
-                try:
-                    item.update(coros_mcp_status(decrypt_creds(self.settings, conn)))
-                except Exception:
-                    item["mcpAuthorized"] = False
-            out.append(item)
-        return {"connections": out, "defaultProvider": self.user.default_provider}
+        authorization = "required"
+        if conn.provider == "coros":
+            try:
+                creds = decrypt_creds(self.settings, conn)
+                status = coros_mcp_status(creds)
+                if (
+                    status.get("mcpTokenValid")
+                    or status.get("restAuthorized")
+                    or creds.get("mcp_refresh_token")
+                ):
+                    authorization = "ok"
+            except Exception:
+                authorization = "required"
+        elif conn.status == "connected":
+            authorization = "ok"
+        return {
+            "connected": True,
+            "authorization": authorization,
+            "capabilities": self._capabilities(conn.provider),
+        }
 
     # profile / activities
 

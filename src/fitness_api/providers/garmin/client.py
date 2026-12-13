@@ -197,8 +197,8 @@ class GarminProvider(FitnessProvider):
             raise ProviderAuthError("Garmin provider is in mock mode.")
         if self._api is None:
             raise ProviderAuthError(
-                "Garmin not logged in. Call POST /api/providers/garmin/auth/login "
-                "or set GARMIN_EMAIL/GARMIN_PASSWORD."
+                "Garmin not logged in. Configure GARMIN_EMAIL/GARMIN_PASSWORD "
+                "on the server (end-user accounts: web app dashboard)."
             )
         return self._api
 

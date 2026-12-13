@@ -56,10 +56,6 @@ class ImportListRequest(BaseModel):
     size: int = 10
 
 
-class McpCallRequest(BaseModel):
-    name: str
-    arguments: dict[str, Any] = {}
-
 # --------------------------------------------------------------------------
 # Constants (from the Training Hub web client; opaque values owned by COROS)
 # --------------------------------------------------------------------------
@@ -281,7 +277,7 @@ class CorosProvider(FitnessProvider):
             return "mock-token"
         if not self.session.access_token:
             raise CorosAuthError(
-                "Not logged in. Call POST /api/auth/login or set COROS_EMAIL/COROS_PASSWORD."
+                "Not logged in. Configure COROS_EMAIL/COROS_PASSWORD on the server (end-user accounts: web app browser sign-in)."
             )
         return self.session.access_token
 
@@ -963,23 +959,11 @@ class CorosProvider(FitnessProvider):
             await self.delete_import(import_id)
             return {"ok": True, "importId": import_id, "mock": self.mock}
 
-        @router.get("/mcp/status", tags=["coros-mcp"])
-        async def mcp_status(request: Request) -> Any:
-            return await ctx.mcp_client().status(ctx.mcp_token(request))
-
-        @router.get("/mcp/discovery", tags=["coros-mcp"])
-        async def mcp_discovery() -> Any:
-            return await ctx.mcp_client().discovery()
-
-        @router.get("/mcp/tools", tags=["coros-mcp"])
-        async def mcp_tools(request: Request) -> Any:
-            return await ctx.mcp_client().list_tools(ctx.mcp_token(request))
-
-        @router.post("/mcp/call", tags=["coros-mcp"])
-        async def mcp_call(request: Request, body: McpCallRequest) -> Any:
-            return await ctx.mcp_client().call_tool(
-                body.name, body.arguments, ctx.mcp_token(request)
-            )
+        # NOTE: no /mcp/* passthrough routes here. The official COROS
+        # MCP tools are used internally by this provider; exposing a
+        # raw passthrough would leak provider-specific tools (and
+        # token-based auth) to clients. The multi-user web app's MCP
+        # server is the only MCP surface.
 
 
 # --------------------------------------------------------------------------

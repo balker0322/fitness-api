@@ -32,7 +32,6 @@ from fitness_api.errors import (
 from fitness_api.providers import build_providers
 from fitness_api.providers.base import FitnessProvider
 from fitness_api.providers.coros.client import FILE_TYPE_API_VALUES, SPORT_TYPE_API_VALUES
-from fitness_api.providers.coros.mcp import CorosMcpClient, McpError
 from fitness_api.providers.garmin.client import GARMIN_FILE_TYPES
 
 logger = logging.getLogger("fitness-watch-api")
@@ -124,15 +123,6 @@ async def _http_handler(_: Request, exc: ProviderHttpError) -> JSONResponse:
     return JSONResponse(status_code=status, content=content)
 
 
-@app.exception_handler(McpError)
-async def _mcp_handler(_: Request, exc: McpError) -> JSONResponse:
-    status = exc.status if exc.status in (401, 403) else 502
-    content: dict[str, Any] = {"detail": exc.message, "upstreamStatus": exc.status}
-    if exc.payload:
-        content["mcp"] = exc.payload
-    return JSONResponse(status_code=status, content=content)
-
-
 # ---------------------------------------------------------------------------
 # Request helpers
 # ---------------------------------------------------------------------------
@@ -151,36 +141,9 @@ def _apply_overrides(provider: FitnessProvider, request: Request) -> None:
         provider.set_region(region)  # type: ignore[attr-defined]
 
 
-def _mcp_token(request: Request) -> str | None:
-    header = request.headers.get("authorization", "")
-    if header.lower().startswith("bearer "):
-        return header[7:].strip()
-    return request.headers.get("x-mcp-token") or None
-
-
-def _make_mcp_client() -> CorosMcpClient:
-    coros = providers.get("coros")
-    return CorosMcpClient(settings.coros, mock=bool(coros and coros.mock))
-
-
-def _session_token(provider: FitnessProvider) -> str:
-    return getattr(getattr(provider, "session", None), "access_token", "") or ""
-
-
 # ---------------------------------------------------------------------------
 # Schemas
 # ---------------------------------------------------------------------------
-
-
-class LoginRequest(BaseModel):
-    email: str | None = None
-    password: str | None = None
-    region: str | None = None
-
-
-class TokenRequest(BaseModel):
-    accessToken: str
-    region: str | None = None
 
 
 class WorkoutCreateRequest(BaseModel):
@@ -207,8 +170,6 @@ def build_provider_router(
     router = APIRouter(prefix=prefix, tags=[provider.name], include_in_schema=include_schema)
     ctx = SimpleNamespace(
         apply=lambda req: _apply_overrides(provider, req),
-        mcp_client=_make_mcp_client,
-        mcp_token=_mcp_token,
         settings=settings,
     )
 
@@ -221,43 +182,9 @@ def build_provider_router(
         async def provider_status() -> dict[str, Any]:
             return provider.status()
 
-    @router.post("/auth/login")
-    async def login(body: LoginRequest) -> Any:
-        prov_settings = getattr(provider, "settings", None)
-        email = body.email or getattr(prov_settings, "email", "")
-        password = body.password or getattr(prov_settings, "password", "")
-        if not email or not password:
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "detail": f"email and password are required (body or {provider.name.upper()}_EMAIL/{provider.name.upper()}_PASSWORD env)."
-                },
-            )
-        result = await provider.login(email, password, body.region)
-        payload: dict[str, Any] = {
-            "loggedIn": True,
-            "provider": provider.name,
-            "mock": provider.mock,
-            "email": email,
-            "result": result,
-        }
-        token = _session_token(provider)
-        if token:
-            payload["accessToken"] = token
-        region = getattr(provider, "region", None)
-        if region:
-            payload["region"] = region
-        return payload
-
-    @router.post("/auth/token")
-    async def set_token(body: TokenRequest) -> dict[str, Any]:
-        provider.set_token(body.accessToken, body.region)
-        return {
-            "loggedIn": True,
-            "provider": provider.name,
-            "mock": provider.mock,
-            "note": "Token stored in server memory. Call GET /../auth/me to verify it.",
-        }
+    # NOTE: no credential-accepting routes on this server by design.
+    # Providers are configured server-side from settings/env; end-user
+    # authorization lives in the multi-user web app (browser OAuth).
 
     @router.post("/auth/logout")
     async def logout() -> dict[str, Any]:

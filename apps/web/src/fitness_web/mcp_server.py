@@ -77,12 +77,16 @@ def build_mcp_server() -> FastMCP:
         return await _run(lambda f: f.get_profile())
 
     @mcp.tool()
-    async def get_connection_status() -> dict[str, Any]:
-        """Show which accounts are connected and whether browser authorization is still needed."""
-        return await _run(lambda f: f.get_connection_status())
+    async def get_capabilities() -> dict[str, Any]:
+        """Describe the connected fitness account: whether it's connected,
+        whether authorization is still valid, and which operations
+        (profile, activities, workout CRUD/schedule/delete, browser
+        authorization) are available. Call this to learn what's
+        possible before attempting an operation."""
+        return await _run(lambda f: f.get_capabilities())
 
     @mcp.tool()
-    async def connect_account(provider: str = "coros", region: str = "en") -> dict[str, Any]:
+    async def connect_account() -> dict[str, Any]:
         """Start browser authorization for the connected account.
 
         Returns a sign-in link (authorizationUrl) and instructions. Give
@@ -90,7 +94,7 @@ def build_mcp_server() -> FastMCP:
         access; then retry the original request. Use this when another
         tool reports that browser authorization is required.
         """
-        return await _run(lambda f: f.connect_account(provider, region))
+        return await _run(lambda f: f.connect_account())
 
     @mcp.tool()
     async def list_activities(

@@ -530,9 +530,13 @@ def test_coros_mcp_token_refresh_on_use(client, monkeypatch):
     assert listed["count"] == 1
     assert seen["creds"]["mcp_access_token"] == "mcp-access-2"
 
-    status = mcp_tool(client, token, "get_connection_status")
-    coros_status = [c for c in status["connections"] if c["provider"] == "coros"][0]
-    assert coros_status["mcpAuthorized"] is True
+    caps = mcp_tool(client, token, "get_capabilities")
+    assert caps["connected"] is True
+    assert caps["authorization"] == "ok"
+    assert caps["capabilities"]["workouts"]["create"] is True
+    assert caps["capabilities"]["browserAuthorization"] is True
+    # Provider identity never leaks to MCP clients.
+    assert "coros" not in str(caps).lower()
 
 
 def test_mcp_connect_account_returns_link(client, monkeypatch):
@@ -550,6 +554,30 @@ def test_mcp_connect_account_returns_link(client, monkeypatch):
     mcp_initialize(client, token)
     out = mcp_tool(client, token, "connect_account", {})
     assert out["authorizationUrl"].startswith("https://mcpus.coros.com/oauth2/authorize")
+    # Parameterless and provider-neutral (the sign-in URL itself is the
+    # provider's own page; everything around it stays generic).
+    assert "provider" not in out
+    assert "fitness account" in out["instructions"]
+
+
+def test_mcp_capabilities_garmin_and_connect_guidance(client):
+    register(client)
+    connect(client, "garmin")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+
+    caps = mcp_tool(client, token, "get_capabilities")
+    assert caps["connected"] is True
+    assert caps["authorization"] == "ok"
+    assert caps["capabilities"]["workouts"]["create"] is True
+    assert caps["capabilities"]["browserAuthorization"] is False
+    assert "garmin" not in str(caps).lower()
+
+    # No browser authorization for this account type: generic
+    # dashboard guidance instead of a provider-specific error.
+    out = mcp_tool(client, token, "connect_account", {})
+    assert "authorizationUrl" not in out
+    assert out["dashboardUrl"].endswith("/")
 
 
 def test_coros_auth_error_is_translated(client):

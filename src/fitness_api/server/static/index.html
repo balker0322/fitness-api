@@ -81,7 +81,7 @@
 <header class="top">
   <div>
     <h1>Fitness API Wrapper — Test UI</h1>
-    <div class="sub">Multi-provider gateway: COROS Training Hub REST + official COROS MCP, and Garmin Connect. Pick a provider — each has its own login, mock/live mode, and endpoint cards.</div>
+    <div class="sub">Multi-provider gateway: COROS Training Hub REST + official COROS MCP, and Garmin Connect. Pick a provider — credentials are configured on the server; this page sends no passwords.</div>
     <div class="ptabs" id="providerTabs"></div>
   </div>
   <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -96,25 +96,10 @@
   <section class="card full" data-card="auth" style="margin-bottom:16px">
     <h2 id="authTitle">Authentication</h2>
     <div class="desc" id="authDesc"></div>
-    <div class="row" id="loginRow" style="grid-template-columns:180px 1fr 1fr">
-      <div id="regionWrap"><label class="field" for="region">Account region</label>
-        <select id="region"><option value="en">en — Americas</option><option value="eu">eu — Europe</option><option value="cn">cn — China</option></select></div>
-      <div><label class="field" for="email">Email</label><input id="email" type="email" placeholder="you@example.com" autocomplete="username"></div>
-      <div><label class="field" for="password">Password</label><input id="password" type="password" placeholder="••••••••" autocomplete="current-password"></div>
+    <div class="btnrow">
+      <button id="logoutBtn" class="ghost">Logout</button>
     </div>
-    <div class="row" id="tokenRow" style="grid-template-columns:1fr auto;align-items:end;margin-top:10px">
-      <div><label class="field" for="tokenInput">Access token (optional, paste instead of login)</label><input id="tokenInput" type="password" placeholder="paste token…"></div>
-      <div class="btnrow" style="margin-top:0">
-        <button id="loginBtn">Login</button>
-        <button id="useTokenBtn" class="ghost">Use token</button>
-        <button id="logoutBtn" class="ghost">Logout</button>
-      </div>
-    </div>
-    <div id="noTokenRow" class="btnrow" style="display:none">
-      <button id="loginBtn2">Login</button>
-      <button id="logoutBtn2" class="ghost">Logout</button>
-    </div>
-    <div class="note" id="authNote">Not logged in.</div>
+    <div class="note" id="authNote">Checking status…</div>
     <div class="meta" data-meta></div>
     <pre class="out" data-out></pre>
   </section>
@@ -124,7 +109,7 @@
   <details class="about">
     <summary>About this wrapper &amp; adding a provider</summary>
     <p><strong>Architecture.</strong> Every source implements one contract (<code>app/providers/base.py:FitnessProvider</code>): profile, activities list/detail/download/delete, daily summaries, uploads, login/logout, mock mode. <code>app/main.py</code> generates a router per provider at <code>/api/providers/&lt;name&gt;/…</code> from that contract, plus each provider's extra routes. To add a provider: implement the contract in <code>app/providers/&lt;name&gt;/</code>, add its settings to <code>app/config.py</code>, register it in <code>app/providers/__init__.py</code>, and add its cards to this page's <code>CARDS</code> config. Nothing else changes.</p>
-    <p><strong>COROS.</strong> Unofficial Training Hub REST (<code>teamapi.*.coros.com</code>) — reverse-engineered, rate-limited, tokens invalidate when you log in elsewhere. Plus a proxy to the official COROS MCP server (OAuth token via <code>COROS_MCP_ACCESS_TOKEN</code> or the MCP card). Legacy flat paths (<code>/api/activities</code>, <code>/api/mcp/…</code>) still work. Detail summaries are centi-scaled (÷100); timezones are quarter-hours.</p>
+    <p><strong>COROS.</strong> Unofficial Training Hub REST (<code>teamapi.*.coros.com</code>) — reverse-engineered, rate-limited, tokens invalidate when you log in elsewhere. The provider uses the official COROS MCP internally for workout tools; it is not exposed as a passthrough here. Legacy flat paths (<code>/api/activities</code>, …) still work. Detail summaries are centi-scaled (÷100); timezones are quarter-hours.</p>
     <p><strong>Garmin.</strong> Via the <code>garminconnect</code> library (Garmin SSO OAuth). Set <code>GARMIN_EMAIL</code>/<code>GARMIN_PASSWORD</code>; tokens persist to <code>GARMIN_TOKEN_DIR</code> (a Docker volume in compose) so restarts resume silently. Accounts with MFA enabled may fail password login — complete an interactive <code>garth</code> login once and point <code>GARMIN_TOKEN_DIR</code> at its tokenstore. FIT download = the original file Garmin stored.</p>
     <p><strong>Mock mode.</strong> Per provider: with no credentials configured (or <code>*_MOCK=1</code>) that provider serves synthetic data — watch the tab dots (amber = mock, green = live). The two providers are independent: COROS can be live while Garmin is mocked.</p>
   </details>
@@ -212,15 +197,6 @@ const CARDS = {
         F.upFile],
       buttons: [{ key: "imports", label: "List imports" }, { key: "upload", label: "Upload file" },
                 { key: "deleteImport", label: "Delete import", cls: "danger", confirm: "Remove this import job?" }] },
-    { id: "mcp", title: "Official COROS MCP proxy", desc: "Streamable-HTTP JSON-RPC to mcp.coros.com/mcp. OAuth bearer token: set COROS_MCP_ACCESS_TOKEN on the server or paste one below.",
-      method: "GET", path: "/mcp/status · /tools · /discovery", upstream: "POST /mcp/call",
-      fields: [
-        { k: "mcpToken", label: "MCP bearer token (optional; overrides server env)", type: "password" },
-        { k: "presets", label: "", type: "presets" },
-        { k: "toolName", label: "Tool name", type: "text", ph: "e.g. querySportRecords" },
-        { k: "toolArgs", label: "Arguments (JSON object)", type: "textarea", value: "{}" }],
-      buttons: [{ key: "mcpStatus", label: "Status probe" }, { key: "mcpDiscovery", label: "Discovery", cls: "ghost" },
-                { key: "mcpTools", label: "List tools", cls: "ghost" }, { key: "mcpCall", label: "Call tool" }] },
   ],
   garmin: [
     { id: "me", title: "Account profile", desc: "socialProfile via garminconnect (get_user_profile).",
@@ -348,14 +324,6 @@ const BUILDERS = {
     return { method: "POST", path: `${B()}/uploads`, formData: fd, needsFile: !file };
   },
   deleteImport: (c) => ({ method: "DELETE", path: `${B()}/uploads/imports/${encodeURIComponent(f(c, "importId"))}` }),
-  mcpStatus: () => ({ method: "GET", path: `${B()}/mcp/status` }),
-  mcpDiscovery: () => ({ method: "GET", path: `${B()}/mcp/discovery` }),
-  mcpTools: () => ({ method: "GET", path: `${B()}/mcp/tools` }),
-  mcpCall: (c) => {
-    let args = {};
-    try { args = JSON.parse(f(c, "toolArgs") || "{}"); } catch (e) { args = { _parseError: String(e) }; }
-    return { method: "POST", path: `${B()}/mcp/call`, json: { name: f(c, "toolName"), arguments: args } };
-  },
 };
 
 // ---------- card rendering ----------
@@ -411,15 +379,7 @@ function applyDateDefaults(root) {
 
 // ---------- transport ----------
 function headers(extra) {
-  const h = Object.assign({}, extra || {});
-  if (P === "coros") {
-    const tok = $("#tokenInput").value.trim();
-    if (tok) h["X-Coros-Token"] = tok;
-    h["X-Coros-Region"] = $("#region").value;
-    const mcpTokEl = $('[data-f="mcpToken"]');
-    if (mcpTokEl && mcpTokEl.value.trim()) h["Authorization"] = "Bearer " + mcpTokEl.value.trim();
-  }
-  return h;
+  return Object.assign({}, extra || {});
 }
 function render(cardEl, { status, ms, body, ok }) {
   $("[data-meta]", cardEl).innerHTML = `<span class="${ok ? "ok" : "err"}">HTTP ${status}</span> <span class="dim">· ${ms} ms</span>`;
@@ -455,10 +415,6 @@ async function request(cardEl, spec) {
 }
 function curlFor(spec) {
   let cmd = `curl -s -X ${spec.method || "GET"} "${location.origin}${spec.path}"`;
-  if (P === "coros") {
-    const tok = $("#tokenInput").value.trim();
-    if (tok) cmd += ` \\\n  -H "X-Coros-Token: ${tok}"`;
-  }
   if (spec.json) cmd += ` \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(spec.json)}'`;
   return cmd;
 }
@@ -569,60 +525,27 @@ async function refreshStatus() {
   $("#authNote").textContent = s.loggedIn
     ? `Logged in to ${who}. Session held in server memory${P === "coros" ? " — logging into the Training Hub elsewhere may invalidate the token" : ""}.`
     : (s.mock
-      ? `${who} mock mode: no credentials configured. Log in above (real API) or set ${P.toUpperCase()}_EMAIL/${P.toUpperCase()}_PASSWORD in .env.`
-      : `Not logged in to ${who}. Log in above or set ${P.toUpperCase()}_EMAIL/${P.toUpperCase()}_PASSWORD in .env.`);
+      ? `${who} mock mode: no credentials configured. Set ${P.toUpperCase()}_EMAIL/${P.toUpperCase()}_PASSWORD in the server environment to go live.`
+      : `Not logged in to ${who}. Configure credentials on the server (see README) — this page never asks for a password.`);
 }
 function switchProvider(name) {
   P = name;
   const isCoros = name === "coros";
-  $("#regionWrap").style.display = isCoros ? "" : "none";
-  $("#loginRow").style.gridTemplateColumns = isCoros ? "180px 1fr 1fr" : "1fr 1fr";
-  $("#tokenRow").style.display = isCoros ? "" : "none";
-  $("#noTokenRow").style.display = isCoros ? "none" : "";
-  $("#authTitle").textContent = `${isCoros ? "COROS" : "Garmin"} authentication`;
-  $("#authDesc").textContent = isCoros
-    ? "Login with your COROS Training Hub email/password (MD5-hashed by the server), or paste an existing access token. The token is kept in server memory and also sent as X-Coros-Token on UI requests."
-    : "Login with your Garmin Connect email/password. The session (OAuth tokens) is kept in server memory and persisted to GARMIN_TOKEN_DIR when configured. Accounts with MFA may need a one-time interactive garth login — see About below.";
+  $("#authTitle").textContent = `${isCoros ? "COROS" : "Garmin"} session`;
+  $("#authDesc").textContent = "Credentials are configured on the server from environment settings (see README) — this page never asks for a password or token. End-user accounts are managed in the multi-user web app.";
   renderCards();
   renderTabs();
   refreshStatus();
 }
 
 // ---------- auth wiring ----------
-$("#loginBtn").addEventListener("click", doLogin);
-$("#loginBtn2").addEventListener("click", doLogin);
-async function doLogin() {
-  const authCard = $('[data-card="auth"]');
-  const body = await request(authCard, {
-    method: "POST", path: `${B()}/auth/login`,
-    json: { email: $("#email").value.trim(), password: $("#password").value,
-            region: P === "coros" ? $("#region").value : undefined },
-  });
-  if (P === "coros" && body && body.accessToken) {
-    $("#tokenInput").value = body.accessToken;
-    localStorage.setItem("corosToken", body.accessToken);
-  }
-  refreshStatus();
-}
-$("#useTokenBtn").addEventListener("click", async () => {
-  const token = $("#tokenInput").value.trim();
-  if (!token) { alert("Paste an access token first."); return; }
-  localStorage.setItem("corosToken", token);
-  await request($('[data-card="auth"]'), { method: "POST", path: `${B()}/auth/token`,
-    json: { accessToken: token, region: $("#region").value } });
-  refreshStatus();
-});
 async function doLogout() {
   await request($('[data-card="auth"]'), { method: "POST", path: `${B()}/auth/logout`, json: {} });
-  $("#tokenInput").value = ""; localStorage.removeItem("corosToken");
   refreshStatus();
 }
 $("#logoutBtn").addEventListener("click", doLogout);
-$("#logoutBtn2").addEventListener("click", doLogout);
 
 // ---------- init ----------
-const savedToken = localStorage.getItem("corosToken") || "";
-if (savedToken) $("#tokenInput").value = savedToken;
 switchProvider("coros");
 </script>
 </body>

@@ -21,9 +21,11 @@ resulting access/refresh tokens (encrypted; refreshed automatically).
 No COROS password is stored. Workouts, activities, profile,
 training-load and schedule reads all go through COROS's official MCP
 tools, so a browser-only COROS connection serves the full tool set.
-If an agent hits a
-missing-authorization error it can call the `connect_account` MCP tool
-to get a fresh sign-in link. When the app is reachable under a public
+The MCP surface is provider-abstract: agents see one connected
+account (`get_capabilities` reports authorization state and the
+operations available, without naming providers), and if an agent hits
+a missing-authorization error it can call the parameterless
+`connect_account` tool to get a fresh sign-in link. When the app is reachable under a public
 origin, set `FITNESS_WEB_PUBLIC_BASE_URL` so the OAuth redirect URI
 matches it.
 
