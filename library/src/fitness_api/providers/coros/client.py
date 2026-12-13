@@ -21,7 +21,7 @@ import logging
 import re
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -50,6 +50,19 @@ def _require_course(course: Any) -> dict[str, Any]:
     if not isinstance(course, dict) or not course:
         raise CorosApiError("workout 'course' must be a non-empty object.")
     return course
+
+
+def _raise_for_mcp_write_error(result: Any) -> Any:
+    """COROS MCP reports write validation failures as result text
+    (HTTP 200, isError=False), e.g. 'course.courseName is required…'.
+    Surface those as errors instead of returning a fake success."""
+    try:
+        text = _mcp_result_text(result).strip()
+    except Exception:
+        return result
+    if text.startswith(("course.", "COROS API error")) or "validation error" in text:
+        raise CorosApiError(text)
+    return result
 
 
 class ImportListRequest(BaseModel):
@@ -419,6 +432,19 @@ class CorosProvider(FitnessProvider):
                     args["sportTypeCodes"] = [int(sport_type)]
                 except (TypeError, ValueError):
                     pass
+            # Without an explicit range the MCP defaults to the current
+            # week only, silently hiding almost all history. Default to
+            # a two-year lookback window instead.
+            if not start_date and not end_date:
+                _end = date.today()
+                _start = _end - timedelta(days=730)
+                args["startDate"] = _start.strftime("%Y%m%d")
+                args["endDate"] = _end.strftime("%Y%m%d")
+            elif start_date and not end_date:
+                args["endDate"] = date.today().strftime("%Y%m%d")
+            elif end_date and not start_date:
+                _end = date.fromisoformat(str(end_date)[:10])
+                args["startDate"] = (_end - timedelta(days=730)).strftime("%Y%m%d")
             requested = max(page * size, size)
             args["limit"] = requested
             text = _mcp_result_text(await self._call_workout_tool("querySportRecords", args))
@@ -886,7 +912,12 @@ class CorosProvider(FitnessProvider):
             arguments["sportType"] = int(sport_type)
         if course_type:
             arguments["courseType"] = course_type
-        return await self._call_workout_tool("queryWorkoutLibrary", arguments)
+        result = await self._call_workout_tool("queryWorkoutLibrary", arguments)
+        text = _mcp_result_text(result)
+        items = _parse_workout_library(text)
+        if items or "No workouts found" in text or text.startswith("Workout Library"):
+            return {"dataList": items, "source": "mcp"}
+        return result
 
     async def get_workout(self, workout_id: str) -> Any:
         return await self._call_workout_tool(
@@ -898,22 +929,30 @@ class CorosProvider(FitnessProvider):
     ) -> Any:
         _require_course(course)
         if date:
-            return await self._call_workout_tool(
-                "createScheduledWorkout", {"date": date, "course": course}
+            return _raise_for_mcp_write_error(
+                await self._call_workout_tool(
+                    "createScheduledWorkout", {"date": date, "course": course}
+                )
             )
-        return await self._call_workout_tool("createSingleWorkout", {"course": course})
+        return _raise_for_mcp_write_error(
+            await self._call_workout_tool("createSingleWorkout", {"course": course})
+        )
 
     async def update_workout(self, workout_id: str, course: dict[str, Any]) -> Any:
         _require_course(course)
-        return await self._call_workout_tool(
-            "updateWorkoutDetails", {"workoutId": str(workout_id), "course": course}
+        return _raise_for_mcp_write_error(
+            await self._call_workout_tool(
+                "updateWorkoutDetails", {"workoutId": str(workout_id), "course": course}
+            )
         )
 
     async def schedule_workout(self, workout_id: str, date: str) -> Any:
         if not date:
             raise CorosApiError("schedule_workout requires a date (yyyyMMdd).")
-        return await self._call_workout_tool(
-            "scheduleWorkout", {"workoutId": str(workout_id), "date": date}
+        return _raise_for_mcp_write_error(
+            await self._call_workout_tool(
+                "scheduleWorkout", {"workoutId": str(workout_id), "date": date}
+            )
         )
 
     async def delete_workout(self, workout_id: str) -> None:
@@ -1230,6 +1269,42 @@ def _parse_training_load(text: str) -> list[dict[str, Any]]:
     return entries
 
 
+_WORKOUT_LIBRARY_SPORT_CODES = {
+    "running": 1,
+    "cycling": 2,
+    "swimming": 3,
+    "strength": 4,
+    "trail running": 5,
+}
+
+
+def _parse_workout_library(text: str) -> list[dict[str, Any]]:
+    """Parse MCP queryWorkoutLibrary text:
+
+        1. Easy Run [Running] [mcp]
+           Workout ID: 4824…
+           ...
+    """
+    items: list[dict[str, Any]] = []
+    pattern = re.compile(
+        r"(?m)^\s*\d+\.\s+(.+?)\s+\[\s*([^\]]+?)\s*\](?:\s*\[[^\]]*\])?\s*\n\s+Workout ID:\s*(\S+)"
+    )
+    for m in pattern.finditer(text or ""):
+        name = m.group(1).strip()
+        sport_code = _WORKOUT_LIBRARY_SPORT_CODES.get(m.group(2).strip().lower())
+        workout_id = m.group(3).strip()
+        items.append(
+            {
+                "workoutId": workout_id,
+                "labelId": workout_id,
+                "name": name,
+                "courseName": name,
+                "sportType": sport_code,
+            }
+        )
+    return items
+
+
 def _parse_training_schedule(text: str) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     matches = list(re.finditer(r"(?m)^(\d{4}-\d{2}-\d{2})\s*$", text))
@@ -1247,29 +1322,39 @@ def _parse_training_schedule(text: str) -> list[dict[str, Any]]:
             for ln in text[m.end() : end].splitlines()
             if ln.strip() and not set(ln.strip()) <= {"=", "-"}
         ]
-        for idx, line in enumerate(lines):
+        for line in lines:
             if line.startswith("Plan ID:"):
                 if current is None:
                     current = {"happenDay": day.replace("-", ""), "date": day}
                 current["planId"] = line.split(":", 1)[1].strip()
             elif line.startswith("idInPlan:") and current is not None:
                 current["idInPlan"] = line.split(":", 1)[1].strip()
-            elif line.startswith("Distance:") and current is not None:
-                current["distanceKm"] = _float_search(r"[0-9]+(?:\.[0-9]+)?", line)
-            elif ": " not in line:
-                # A real entry title is followed by its field lines.
-                # Footer/instruction sentences (e.g. "Use Plan ID with
-                # queryTrainingPlanDetails before updateTrainingPlan…")
-                # are not: skip those.
-                nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
-                if not nxt.startswith(("Plan ID:", "idInPlan:", "Distance:")):
-                    continue
                 _commit()
-                current = {
-                    "happenDay": day.replace("-", ""),
-                    "date": day,
-                    "workoutName": line,
-                }
+                current = None
+            elif line.startswith("Distance:"):
+                if current is None:
+                    current = {"happenDay": day.replace("-", ""), "date": day}
+                current["distanceKm"] = _float_search(r"[0-9]+(?:\.[0-9]+)?", line)
+            elif ": " in line or line.startswith(("To view", "To reschedule", "Use ")):
+                # Field lines and instruction footers are not titles.
+                continue
+            elif line == "Standalone workout (scheduled from the workout library)":
+                # Generic description line that follows the real title.
+                continue
+            else:
+                # First bare line of an entry is its title; a bare line
+                # after a completed entry starts the next one.
+                if (
+                    current is not None
+                    and "workoutName" in current
+                    and ("planId" in current or "idInPlan" in current)
+                ):
+                    _commit()
+                    current = None
+                if current is None:
+                    current = {"happenDay": day.replace("-", ""), "date": day}
+                if "workoutName" not in current:
+                    current["workoutName"] = line
         _commit()
     return entries
 

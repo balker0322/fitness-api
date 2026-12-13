@@ -15,7 +15,12 @@ import fitness_web.app as app_module
 import fitness_web.facade as facade_module
 import fitness_web.providers as providers_module
 from fitness_web.app import create_app
-from fitness_web.canonical import WorkoutInput, canonical_to_coros, canonical_to_garmin
+from fitness_web.canonical import (
+    WorkoutInput,
+    canonical_to_coros,
+    canonical_to_garmin,
+    coros_to_canonical,
+)
 from fitness_web.config import WebSettings
 from fitness_web.facade import DELETED_MARKER
 
@@ -438,9 +443,34 @@ def test_canonical_translators():
     assert garmin["workoutSegments"][1]["workoutSteps"][0]["type"] == "RepeatGroupDTO"
 
     coros = canonical_to_coros(w)
-    assert coros["name"] == "Mix"
+    # COROS MCP course schema: courseName/courseDescription, single-target
+    # sections, repeats expanded (warmup + 4x(interval + recovery) = 9).
+    assert coros["courseName"] == "Mix"
+    assert coros["courseDescription"] == "Mix"
     assert coros["sportType"] == 1
-    assert coros["sections"][1]["repeat"] == 4
+    assert coros["sections"][0] == {"sectionType": 1, "targetType": 2, "targetValue": 300}
+    assert len(coros["sections"]) == 9
+    assert coros["sections"][1] == {"sectionType": 2, "targetType": 1, "targetValue": 400}
+    assert coros["sections"][2] == {"sectionType": 3, "targetType": 2, "targetValue": 60}
+
+    # MCP course JSON (as stored by COROS) reads back to canonical steps.
+    back = coros_to_canonical(
+        {
+            "courseName": "Stored",
+            "courseDescription": "Stored desc",
+            "sportType": 1,
+            "sections": [
+                {"sectionType": 2, "targetType": 2, "targetValue": 1800},
+                {"sectionType": 4, "targetType": 4},
+            ],
+        }
+    )
+    assert back["name"] == "Stored"
+    assert back["description"] == "Stored desc"
+    assert back["segments"][0]["steps"] == [
+        {"kind": "duration", "duration_seconds": 1800, "intensity": "active"}
+    ]
+    assert back["segments"][1]["steps"] == [{"kind": "lap", "intensity": "cooldown"}]
 
 
 # -- COROS OAuth browser flow ------------------------------------------------------
@@ -740,6 +770,31 @@ def test_data_endpoints_aggregate_accounts(client):
     schedule = client.get("/api/data/schedule").json()
     assert schedule["available"] is True
     assert schedule["count"] == 1
+
+
+def test_garmin_activity_summary_uses_activity_name_and_type(client, monkeypatch):
+    # Real garminconnect summary shape: activityName + activityType,
+    # no sportType key, eventType "uncategorized".
+    async def fake_list(self, page=1, size=20, **kwargs):
+        return {
+            "activities": [
+                {
+                    "activityId": 555,
+                    "activityName": "Amadeo - W2 Thu Easy Run #2 - 5.5km Easy",
+                    "activityType": {"typeId": 1, "typeKey": "running"},
+                    "eventType": {"typeId": 9, "typeKey": "uncategorized"},
+                    "startTimeLocal": "2026-01-01 17:38:08",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(FakeGarminProvider, "list_activities", fake_list)
+    register(client)
+    connect(client, "garmin")
+    out = client.get("/api/data/activities").json()
+    assert out["count"] == 1
+    assert out["activities"][0]["title"] == "Amadeo - W2 Thu Easy Run #2 - 5.5km Easy"
+    assert out["activities"][0]["sport"] == "running"
 
 
 def test_data_schedule_unavailable_without_capable_account(client):

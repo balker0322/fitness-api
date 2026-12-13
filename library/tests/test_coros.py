@@ -245,6 +245,53 @@ def test_mcp_list_activities_parsing_and_paging(monkeypatch):
     assert second_page["dataList"][0]["totalTime"] == 3600 + 123
 
 
+def test_mcp_list_activities_defaults_to_wide_window(monkeypatch):
+    # Without dates COROS defaults to the current week — the provider
+    # must ask for a wide lookback window instead.
+    captured = {}
+
+    async def fake_call(self, name, arguments=None, token_override=None):
+        captured.update(arguments or {})
+        return {
+            "content": [{"type": "text", "text": "Sport Records — (0 records)\n"}],
+            "isError": False,
+        }
+
+    monkeypatch.setattr(CorosMcpClient, "call_tool", fake_call)
+    provider = _mcp_provider()
+    asyncio.run(provider.list_activities(page=1, size=20))
+    assert captured["startDate"] < captured["endDate"]
+    assert len(captured["startDate"]) == 8
+    assert captured["limit"] == 20
+
+    asyncio.run(provider.list_activities(page=1, size=20, start_date="2026-01-01"))
+    assert captured["startDate"] == "20260101"
+
+
+def test_mcp_create_workout_surfaces_validation_errors(monkeypatch):
+    from fitness_api.errors import CorosApiError
+
+    def install(text):
+        async def fake_call(self, name, arguments=None, token_override=None):
+            return {"content": [{"type": "text", "text": text}], "isError": False}
+
+        monkeypatch.setattr(CorosMcpClient, "call_tool", fake_call)
+
+    provider = _mcp_provider()
+    install("course.courseName is required and must be a non-empty string.")
+    try:
+        asyncio.run(provider.create_workout({"sections": []}))
+        raised = None
+    except CorosApiError as exc:
+        raised = exc
+    assert raised is not None
+    assert "courseName" in str(raised)
+
+    install("Workout saved in the user's workout library. Workout ID: 123")
+    result = asyncio.run(provider.create_workout({"courseName": "X"}))
+    assert "Workout ID: 123" in str(result)
+
+
 def test_mcp_activity_detail_parsing(monkeypatch):
     _fake_mcp(
         monkeypatch,
@@ -309,6 +356,61 @@ def test_mcp_summaries_schedule_and_fit_url(monkeypatch):
     assert len(schedule["scheduleList"]) == 2
     url = asyncio.run(provider.get_activity_download_url("111111111111111111", "fit", "100"))
     assert url.endswith(".fit")
+
+
+def test_mcp_schedule_and_library_text_parsing(monkeypatch):
+    # Real MCP formats captured from queryTrainingSchedule /
+    # queryWorkoutLibrary against a live account.
+    _fake_mcp(
+        monkeypatch,
+        {
+            "queryTrainingSchedule": (
+                "Training Schedule\n========================\n\n"
+                "2026-12-25\nComprehensive Test Run\n"
+                "Standalone workout (scheduled from the workout library)\n"
+                "idInPlan: 1\nDistance: 2.00 km\nEstimated Time: 20:00\n"
+                "To view or modify this workout, use queryScheduledWorkoutDetails "
+                "then updateScheduledWorkout with this date and idInPlan.\n\n"
+                "2026-12-26\nComprehensive Scheduled\n"
+                "Standalone workout (scheduled from the workout library)\n"
+                "idInPlan: 2\nEstimated Time: 1:00:00"
+            ),
+            "queryWorkoutLibrary": (
+                "Workout Library\n========================\nTotal workouts: 2\n\n"
+                "1. Comprehensive Test Run [Running] [mcp]\n"
+                "   Workout ID: 482412273202283100\n"
+                "   Estimated Time: 20:00\n   Distance: 2.00 km\n   Sets: 4\n\n"
+                "2. Morning Ride [Cycling] [mcp]\n"
+                "   Workout ID: 482400000000000001\n"
+                "   Estimated Time: 45:00"
+            ),
+        },
+    )
+    provider = _mcp_provider()
+    schedule = asyncio.run(provider.get_schedule("2026-12-24", "2026-12-26"))
+    assert [e["workoutName"] for e in schedule["scheduleList"]] == [
+        "Comprehensive Test Run",
+        "Comprehensive Scheduled",
+    ]
+    assert schedule["scheduleList"][0]["idInPlan"] == "1"
+
+    library = asyncio.run(provider.list_workouts())
+    assert library["dataList"] == [
+        {
+            "workoutId": "482412273202283100",
+            "labelId": "482412273202283100",
+            "name": "Comprehensive Test Run",
+            "courseName": "Comprehensive Test Run",
+            "sportType": 1,
+        },
+        {
+            "workoutId": "482400000000000001",
+            "labelId": "482400000000000001",
+            "name": "Morning Ride",
+            "courseName": "Morning Ride",
+            "sportType": 2,
+        },
+    ]
 
 
 def test_mcp_summaries_translates_range_to_days(monkeypatch):

@@ -231,32 +231,51 @@ def canonical_to_garmin(w: WorkoutInput) -> dict[str, Any]:
 # -- canonical -> COROS -------------------------------------------------------------
 
 
+_COROS_SECTION_TYPE = {
+    "warmup": 1,
+    "interval": 2,
+    "active": 2,
+    "recovery": 3,
+    "rest": 3,
+    "cooldown": 4,
+}
+
+
 def canonical_to_coros(w: WorkoutInput) -> dict[str, Any]:
-    if w.sport not in COROS_SPORT_CODES:
+    """Translate to the COROS MCP course schema (the only write path):
+    {courseName, courseDescription, sportType (1/2/5), sections[]}.
+    MCP sections are single-target blocks ({sectionType, targetType,
+    targetValue}) with no repeat support server-side, so each canonical
+    step becomes a section and segment repeats are expanded."""
+    if w.sport not in COROS_SPORT_CODES or COROS_SPORT_CODES[w.sport] not in (1, 2, 5):
         raise ValueError(
             f"Sport '{w.sport}' cannot be created as a workout here. "
             "Supported: running, cycling, trail_running."
         )
-    sections = []
-    for idx, seg in enumerate(w.segments):
-        steps = []
+    sections: list[dict[str, Any]] = []
+    for seg in w.segments:
+        seg_sections: list[dict[str, Any]] = []
         for st in seg.steps:
-            item: dict[str, Any] = {"type": st.kind}
-            if st.kind == "duration":
-                item["duration"] = int(st.duration_seconds or 0)
-            elif st.kind == "distance":
-                item["distance"] = int(st.distance_meters or 0)
-            if st.intensity:
-                item["intensity"] = st.intensity
-            steps.append(item)
-        sections.append(
-            {
-                "name": seg.name or f"Section {idx + 1}",
-                "repeat": seg.repeat,
-                "steps": steps,
+            section: dict[str, Any] = {
+                "sectionType": _COROS_SECTION_TYPE.get(st.intensity or "", 2),
             }
-        )
-    return {"name": w.name, "sportType": COROS_SPORT_CODES[w.sport], "sections": sections}
+            if st.kind == "duration":
+                section["targetType"] = 2
+                section["targetValue"] = int(st.duration_seconds or 0)
+            elif st.kind == "distance":
+                section["targetType"] = 1
+                section["targetValue"] = int(st.distance_meters or 0)
+            else:  # lap -> free mode, no target value
+                section["targetType"] = 4
+            seg_sections.append(section)
+        for _ in range(max(seg.repeat, 1)):
+            sections.extend(dict(s) for s in seg_sections)
+    return {
+        "courseName": w.name,
+        "courseDescription": w.description or w.name,
+        "sportType": COROS_SPORT_CODES[w.sport],
+        "sections": sections,
+    }
 
 
 def translate_create(provider_name: str, w: WorkoutInput) -> dict[str, Any]:
@@ -374,6 +393,9 @@ def coros_to_canonical(course: dict[str, Any]) -> dict[str, Any]:
             for s in (seg.get("steps") or seg.get("workoutSteps") or [])
             if isinstance(s, dict)
         ]
+        if not steps and isinstance(seg.get("targetType"), (int, float)):
+            # COROS MCP section: single target block.
+            steps = [_coros_mcp_step(seg)]
         segments.append(
             {
                 "name": seg.get("name") or seg.get("sectionName"),
@@ -384,9 +406,29 @@ def coros_to_canonical(course: dict[str, Any]) -> dict[str, Any]:
     return {
         "name": name,
         "sport": sport,
-        "description": course.get("description"),
+        "description": course.get("description") or course.get("courseDescription"),
         "segments": segments,
     }
+
+
+_COROS_SECTION_INTENSITY = {1: "warmup", 2: "active", 3: "recovery", 4: "cooldown"}
+
+
+def _coros_mcp_step(section: dict[str, Any]) -> dict[str, Any]:
+    """One MCP section ({sectionType, targetType, targetValue}) as a
+    canonical step. targetType: 1=distance, 2=duration, 3=elevation, 4=free."""
+    step: dict[str, Any] = {
+        "intensity": _COROS_SECTION_INTENSITY.get(section.get("sectionType"), "active"),
+    }
+    target_type = section.get("targetType")
+    value = section.get("targetValue")
+    if target_type == 2:
+        step.update(kind="duration", duration_seconds=value)
+    elif target_type == 1:
+        step.update(kind="distance", distance_meters=value)
+    else:
+        step.update(kind="lap")
+    return step
 
 
 def native_to_canonical(provider_name: str, native: dict[str, Any]) -> dict[str, Any]:

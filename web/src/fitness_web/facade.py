@@ -105,6 +105,20 @@ def _find_items(obj: Any, keys: tuple[str, ...]) -> list[Any]:
 
 
 def _find_course(obj: Any) -> dict[str, Any] | None:
+    # COROS MCP workout details embed the course as JSON inside text:
+    # "Course JSON: {...}".
+    for node in _walk(obj):
+        if isinstance(node, str) and "Course JSON:" in node:
+            start = node.find("{", node.find("Course JSON:"))
+            if start >= 0:
+                # The JSON may arrive quote-escaped ({\"courseName\":…}).
+                for candidate in (node[start:], node[start:].replace('\\"', '"')):
+                    try:
+                        parsed, _end = json.JSONDecoder().raw_decode(candidate)
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except (ValueError, json.JSONDecodeError):
+                        continue
     for node in _walk(obj):
         if isinstance(node, dict) and isinstance(node.get("sections"), list):
             return node
@@ -129,6 +143,12 @@ def _find_id(obj: Any, keys: tuple[str, ...] = ("workoutId", "id", "labelId", "a
                 value = node.get(key)
                 if isinstance(value, (str, int)) and str(value):
                     return str(value)
+    # MCP write confirmations carry the id in text: "Workout ID: 4824…".
+    for node in _walk(obj):
+        if isinstance(node, str):
+            match = re.search(r"Workout ID:\s*(\d+)", node)
+            if match:
+                return match.group(1)
     return None
 
 
@@ -303,6 +323,16 @@ class FitnessFacade:
         )
         return {r[0] for r in rows}
 
+    def _clear_tombstone(self, provider_name: str, native_id: str) -> None:
+        """Creating a workout resurrects its id (COROS upserts by name),
+        so drop any tombstone for it."""
+        self.session.query(WorkoutTombstone).filter(
+            WorkoutTombstone.user_id == self.user.id,
+            WorkoutTombstone.provider == provider_name,
+            WorkoutTombstone.workout_id == native_id,
+        ).delete()
+        self.session.commit()
+
     def _is_deleted(self, provider_name: str, native_id: str, name: str | None) -> bool:
         if provider_name != "coros":
             return False
@@ -431,9 +461,15 @@ class FitnessFacade:
             sport = canonical_sport_from_coros_activity_code(sport_raw)
         else:
             sport = canonical_sport_from_garmin_key(sport_raw)
+        if sport == "other":
+            # Garmin activity summaries carry activityType.typeKey
+            # (eventTypeDTO/eventType are often "uncategorized").
+            activity_type = item.get("activityType") or item.get("eventTypeDTO") or {}
+            if isinstance(activity_type, dict):
+                sport = canonical_sport_from_garmin_key(activity_type.get("typeKey"))
         return {
             "id": self._opaque(provider_name, native_id, sport_native or None),
-            "title": _first_str(item, ("name", "title", "sportTypeName")) or sport,
+            "title": _first_str(item, ("activityName", "name", "title", "sportTypeName")) or sport,
             "sport": sport,
             "date": _first_str(
                 item, ("startTimeLocal", "startTime", "localDate", "startDate", "date")
@@ -463,7 +499,9 @@ class FitnessFacade:
             try:
                 result = await self._execute(
                     provider_name,
-                    lambda p, w=want: p.list_activities(page=1, size=w),
+                    lambda p, w=want: p.list_activities(
+                        page=1, size=w, start_date=start_date, end_date=end_date
+                    ),
                 )
             except Exception as exc:
                 errors.append(exc)
@@ -573,6 +611,8 @@ class FitnessFacade:
             provider_name, lambda p: p.create_workout(native, date=native_date)
         )
         created_id = _find_id(result)
+        if created_id:
+            self._clear_tombstone(provider_name, created_id)
         return {
             "id": self._opaque(provider_name, created_id) if created_id else None,
             "workout": workout.model_dump(),
