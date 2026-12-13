@@ -1,11 +1,12 @@
 """Provider-agnostic facade used by the MCP server.
 
-An agent only ever sees canonical shapes and opaque signed ids. The
-facade resolves an id (or the user's default connection) to a provider,
-translates canonical <-> native, and hides provider quirks — notably
-COROS deletion, which upstream does not support: the workout is renamed
-with a reserved marker and tombstoned locally, so unified views behave
-exactly like Garmin's real delete.
+Reads return canonical shapes merged across every connected account
+and use opaque signed ids. Writes target exactly one account: the
+explicitly selected provider when given, otherwise the user's default
+connection. The facade translates canonical <-> native and hides
+provider quirks — notably COROS deletion, which upstream does not
+support: the workout is renamed with a reserved marker and tombstoned
+locally, so unified views behave exactly like Garmin's real delete.
 """
 
 from __future__ import annotations
@@ -228,10 +229,39 @@ class FitnessFacade:
             raise FacadeError("No fitness provider is connected. Connect one in the web app first.")
         return conn.provider
 
+    def _normalize_write_provider(self, provider: str | None) -> str | None:
+        """Normalize an explicitly selected write provider, if given."""
+        if provider is None:
+            return None
+        if not isinstance(provider, str):
+            raise FacadeError("Provider selection must be 'coros' or 'garmin'.")
+        selected = provider.strip().lower()
+        if selected not in ("coros", "garmin"):
+            raise FacadeError("Provider selection must be 'coros' or 'garmin'.")
+        return selected
+
+    def _selected_write_provider(self, provider: str | None = None) -> str:
+        """Resolve the single provider targeted by a write.
+
+        Writes never fan out to every connected account: an explicit
+        selection targets exactly that account, while omitting it keeps
+        the legacy behavior of using the user's default connection.
+        """
+        selected = self._normalize_write_provider(provider)
+        if selected is None:
+            return self._default_provider_name()
+        if get_connection(self.session, self.user.id, selected) is None:
+            raise FacadeError(
+                f"The selected provider account ({selected}) is not connected. "
+                "Connect it in the web app first."
+            )
+        return selected
+
     def _connections(self) -> list[ProviderConnection]:
         """All of the user's provider connections (one account per
         provider). Reads aggregate across every connected provider;
-        writes target the default connection."""
+        writes target the default connection unless a provider is
+        explicitly selected, and never fan out to all accounts."""
         return (
             self.session.query(ProviderConnection)
             .filter(ProviderConnection.user_id == self.user.id)
@@ -539,6 +569,21 @@ class FitnessFacade:
         payload = self._decode(opaque)
         return payload["p"], str(payload["id"]), payload.get("s")
 
+    async def _resolve_workout_pair(
+        self, opaque: str, provider: str | None = None
+    ) -> tuple[str, str, str | None]:
+        """Resolve a workout id and, when a provider was selected,
+        verify that the workout belongs to that provider's account."""
+        provider_name, native_id, sport = await self._resolve_pair(opaque)
+        selected = self._normalize_write_provider(provider)
+        if selected is not None and selected != provider_name:
+            raise FacadeError(
+                "That workout belongs to a different connected account than the "
+                "selected provider. Use list_workouts and pass an id for the "
+                "selected provider."
+            )
+        return provider_name, native_id, sport
+
     # workouts
 
     def _workout_summary(self, provider_name: str, item: Any) -> dict[str, Any] | None:
@@ -600,8 +645,13 @@ class FitnessFacade:
                 raise FacadeNotFound("Workout not found.")
         return {"id": opaque_id, "workout": canonical}
 
-    async def create_workout(self, workout: WorkoutInput, date: str | None = None) -> dict[str, Any]:
-        provider_name = self._default_provider_name()
+    async def create_workout(
+        self,
+        workout: WorkoutInput,
+        date: str | None = None,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        provider_name = self._selected_write_provider(provider)
         try:
             native = translate_create(provider_name, workout)
         except ValueError as exc:
@@ -619,8 +669,13 @@ class FitnessFacade:
             "scheduledDate": date,
         }
 
-    async def update_workout(self, opaque_id: str, workout: WorkoutInput) -> dict[str, Any]:
-        provider_name, native_id, _sport = await self._resolve_pair(opaque_id)
+    async def update_workout(
+        self,
+        opaque_id: str,
+        workout: WorkoutInput,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        provider_name, native_id, _sport = await self._resolve_workout_pair(opaque_id, provider)
         if provider_name == "coros" and native_id in self._tombstone_ids("coros"):
             raise FacadeNotFound("Workout not found.")
         try:
@@ -630,8 +685,13 @@ class FitnessFacade:
         await self._execute(provider_name, lambda p: p.update_workout(native_id, native))
         return {"id": opaque_id, "workout": workout.model_dump()}
 
-    async def schedule_workout(self, opaque_id: str, date: str) -> dict[str, Any]:
-        provider_name, native_id, _sport = await self._resolve_pair(opaque_id)
+    async def schedule_workout(
+        self,
+        opaque_id: str,
+        date: str,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        provider_name, native_id, _sport = await self._resolve_workout_pair(opaque_id, provider)
         if provider_name == "coros" and native_id in self._tombstone_ids("coros"):
             raise FacadeNotFound("Workout not found.")
         native_date = date.replace("-", "") if provider_name == "coros" else date
@@ -701,8 +761,12 @@ class FitnessFacade:
         scheduled.sort(key=lambda s: s.get("date") or "")
         return {"schedule": scheduled, "count": len(scheduled)}
 
-    async def delete_workout(self, opaque_id: str) -> dict[str, Any]:
-        provider_name, native_id, _sport = await self._resolve_pair(opaque_id)
+    async def delete_workout(
+        self,
+        opaque_id: str,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        provider_name, native_id, _sport = await self._resolve_workout_pair(opaque_id, provider)
         if provider_name == "garmin":
             await self._execute(provider_name, lambda p: p.delete_workout(native_id))
             return {"id": opaque_id, "deleted": True}

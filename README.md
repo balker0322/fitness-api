@@ -74,9 +74,9 @@ Point any MCP client at it, e.g.:
 }
 ```
 
-The token is shown once; regenerating revokes the previous one. There
-are no provider names, ids, or credentials in anything the server
-returns — ids are opaque and signed per user. Tools:
+The token is shown once; regenerating revokes the previous one. Read
+responses contain no provider ids or credentials — ids are opaque and
+signed per user. Tools:
 
 | Tool | Term |
 |---|---|
@@ -86,9 +86,17 @@ returns — ids are opaque and signed per user. Tools:
 | `list_activities` / `get_activity` | **activities**, merged across accounts |
 | `list_workouts` / `get_workout` / `create_workout` / `update_workout` / `delete_workout` | **workout** templates |
 | `schedule_workout` / `list_schedule` | **schedule** occurrences |
+| `coros_create_workout` / `coros_update_workout` / `coros_schedule_workout` / `coros_delete_workout` | COROS-targeted workout writes |
+| `garmin_create_workout` / `garmin_update_workout` / `garmin_schedule_workout` / `garmin_delete_workout` | Garmin-targeted workout writes |
 
 Reads (`list_*`, `get_profile`) aggregate **all** connected accounts.
-Writes (`create_workout`) go to your **default account** (Accounts page).
+Writes never fan out to every account. The generic write tools accept
+an optional `provider` (`"coros"` or `"garmin"`); for example,
+`create_workout(..., provider="garmin")` writes only to Garmin, and
+`coros_schedule_workout(...)` schedules only in COROS. Omitting
+`provider` on `create_workout` uses your **default account** (Accounts
+page). For update/schedule/delete, the workout id already identifies
+its account, and an explicit `provider` acts as a mismatch check.
 
 ## Repository layout
 

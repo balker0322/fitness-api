@@ -501,8 +501,8 @@ export function AccountsPage({ me, reloadMe }) {
         <section className="card">
           <h3 style={{ marginTop: 0 }}>Default account</h3>
           <p className="muted small">
-            New workouts created here or from your MCP client are saved to the default account.
-            Reads always merge every connected account.
+            New workouts created here are saved to the default account. MCP clients can
+            select COROS or Garmin for each write. Reads always merge every connected account.
           </p>
           <div className="field" style={{ maxWidth: 280 }}>
             <label htmlFor="default-provider">Default</label>
