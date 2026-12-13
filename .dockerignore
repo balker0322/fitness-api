@@ -3,9 +3,13 @@ __pycache__
 .pytest_cache
 .env
 .git
-tests
+library/tests
+web/tests
+web/ui/node_modules
+web/ui/dist
 *.md
 !README.md
+!library/README.md
 Dockerfile
 docker-compose.yml
 .DS_Store

@@ -21,6 +21,10 @@ server = [
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    # Tests exercise the dev server via TestClient.
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
 ]
 
 [build-system]

@@ -2,7 +2,6 @@
 name = "fitness-web"
 version = "0.1.0"
 description = "Multi-user web app + per-user MCP server on top of fitness-api"
-readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fitness-api>=1.0.0",
@@ -23,7 +22,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-fitness-api = { path = "../..", editable = true }
+fitness-api = { path = "../library", editable = true }
 
 [build-system]
 requires = ["hatchling"]
