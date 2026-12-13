@@ -453,6 +453,8 @@ def test_coros_scheduled_workout_read_update_delete_via_mcp(client):
     )
     assert result["deleted"] is True
     assert fake.deleted_hard is False
+    # COROS occurrences are renamed upstream with a DELETED prefix.
+    assert fake.scheduled_updated[2]["courseName"] == "DELETED: Tempo Updated"
 
     listed_after = mcp_tool(
         client, token, "list_schedule",

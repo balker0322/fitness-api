@@ -296,8 +296,10 @@ def build_mcp_server() -> FastMCP:
         """Remove a scheduled workout from the schedule.
 
         Garmin: the occurrence is unscheduled. COROS: upstream has no
-        scheduled-delete tool, so the occurrence is hidden in this
-        app's views (remove it in the COROS app to erase it upstream).
+        scheduled-delete tool, so the workout is renamed with a
+        "DELETED: " prefix (visible on the watch even when the name is
+        truncated) and hidden in this app's views (remove it in the
+        COROS app to erase it upstream).
 
         provider: optional "coros" or "garmin" safety check — the id
         already identifies its account, so when given it must match.

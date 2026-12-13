@@ -43,6 +43,10 @@ from fitness_web.providers import (
 from fitness_web.security import sign_payload, verify_payload
 
 DELETED_MARKER = "__FITNESS_API_DELETED__::"
+# User-visible prefix for COROS scheduled workouts deleted through this
+# app (upstream has no scheduled-delete). A prefix — not a suffix — so
+# it stays visible when the watch truncates the workout name.
+SCHEDULED_DELETED_PREFIX = "DELETED: "
 
 
 class FacadeError(Exception):
@@ -909,7 +913,9 @@ class FitnessFacade:
             )
             course = _find_course(result) or {}
             canonical = coros_to_canonical(course)
-            if str(canonical.get("name") or "").startswith(DELETED_MARKER):
+            if str(canonical.get("name") or "").startswith(
+                (DELETED_MARKER, SCHEDULED_DELETED_PREFIX)
+            ):
                 raise FacadeNotFound("Scheduled workout not found.")
         else:
             workout_id = str(refs.get("workout_id") or "")
@@ -965,9 +971,44 @@ class FitnessFacade:
         if native_id in self._tombstone_ids(provider_name):
             return {"id": opaque_id, "date": refs.get("date"), "deleted": True}
         if provider_name == "coros":
-            # COROS has no scheduled-delete upstream tool: hide the
-            # occurrence in unified views (removal in the COROS app).
-            self._add_tombstone(provider_name, native_id)
+            # COROS has no scheduled-delete upstream tool. Best-effort
+            # rename the occurrence upstream with a DELETED prefix so
+            # it is obvious on the watch/COROS app that it is slated
+            # for deletion (a prefix survives name truncation), then
+            # hide it in unified views via a tombstone. Removal in the
+            # COROS app erases it upstream for good.
+            original_name: str | None = None
+            id_in_plan = str(refs.get("id_in_plan") or "")
+            if id_in_plan.isdigit() and refs.get("date"):
+                try:
+                    detail = await self._execute(
+                        provider_name,
+                        lambda p: p.get_scheduled_workout(refs["date"], id_in_plan),
+                    )
+                except Exception:
+                    detail = None
+                course = _find_course(detail) if detail is not None else None
+                if course:
+                    found = _find_name_field(course)
+                    if found:
+                        key, original_name = found
+                        if not str(original_name or "").startswith(
+                            SCHEDULED_DELETED_PREFIX
+                        ):
+                            renamed = copy.deepcopy(course)
+                            renamed[key] = SCHEDULED_DELETED_PREFIX + (
+                                original_name or ""
+                            )
+                            try:
+                                await self._execute(
+                                    provider_name,
+                                    lambda p: p.update_scheduled_workout(
+                                        refs["date"], id_in_plan, renamed
+                                    ),
+                                )
+                            except Exception:
+                                pass  # tombstone below still hides it
+            self._add_tombstone(provider_name, native_id, original_name)
             return {"id": opaque_id, "date": refs.get("date"), "deleted": True}
         scheduled_id = str(refs.get("scheduled_id") or "")
         if not scheduled_id:

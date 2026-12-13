@@ -104,8 +104,10 @@ COROS. Omitting `provider` uses your **default account** (Accounts
 page). For read/update/delete of a scheduled workout, the id already
 identifies its account, and an explicit `provider` acts as a mismatch
 check. Deleting a scheduled workout unschedules it on Garmin; COROS
-has no upstream scheduled-delete tool, so the occurrence is hidden in
-this app's views (remove it in the COROS app to erase it upstream).
+has no upstream scheduled-delete tool, so the workout is renamed with
+a `DELETED: ` prefix (visible on the watch even when the name is
+truncated) and hidden in this app's views (remove it in the COROS app
+to erase it upstream).
 
 ## Repository layout
 
