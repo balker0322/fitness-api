@@ -172,7 +172,7 @@ def test_workout_empty_course_rejected():
     assert r.status_code == 502
 
 
-# -- MCP-first read operations (official MCP text responses) ---------------------
+# -- MCP read operations (legacy fallback branches; reads are REST-primary) ---
 # Samples follow the live server formats captured 2026-12-13 (ids sanitized).
 
 
@@ -184,7 +184,11 @@ def _fake_mcp(monkeypatch, texts):
 
 
 def _mcp_provider():
-    return CorosProvider(CorosSettings(mcp_access_token="test-token", mock_mode="0"))
+    provider = CorosProvider(CorosSettings(mcp_access_token="test-token", mock_mode="0"))
+    # Reads are REST-primary in production; these tests exercise the
+    # legacy MCP fallback branches explicitly.
+    provider._prefer_rest_reads = False
+    return provider
 
 
 def test_mcp_token_counts_as_credentials_not_mock():

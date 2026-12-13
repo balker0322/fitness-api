@@ -243,6 +243,12 @@ class CorosProvider(FitnessProvider):
         self.session = Session(region=settings.region)
         self._forced_mock = settings.mock_mode == "1"
         self._mock = settings.mock_enabled
+        # Migration off the official MCP, one functionality at a
+        # time: reads (activities, detail, profile, summaries,
+        # schedule, FIT download) are REST-primary. The MCP branches
+        # below remain as dead fallback until workout CRUD migrates
+        # (see _call_workout_tool consumers), then are deleted.
+        self._prefer_rest_reads = True
 
     # -- state ------------------------------------------------------------
 
@@ -435,7 +441,7 @@ class CorosProvider(FitnessProvider):
     ) -> dict[str, Any]:
         if self._mock:
             return _mock_activity_list(page=page, size=size)
-        if self._mcp_available():
+        if self._mcp_available() and not self._prefer_rest_reads:
             # Official MCP has no offset paging: fetch size*page most
             # recent records in range and slice the requested page out.
             # mode_list has no MCP equivalent and is ignored here.
@@ -482,9 +488,30 @@ class CorosProvider(FitnessProvider):
         modes = resolve_mode_list(mode_list)
         if modes:
             params["modeList"] = modes
-        return await self._request(
+        data = await self._request(
             "GET", self._url("activity/query", params), headers=self._headers()
         )
+        # REST items carry epoch startTime; consumers expect the ISO
+        # local string the MCP text parser produced (used for date
+        # sorting/filtering). Synthesize startTimeLocal from the
+        # item's own timezone offset (quarter-hours).
+        if isinstance(data, dict):
+            for item in data.get("dataList") or []:
+                if not isinstance(item, dict):
+                    continue
+                start_ts = item.get("startTime")
+                if isinstance(start_ts, (int, float)) and not item.get("startTimeLocal"):
+                    tz_q = item.get("startTimezone") or 0
+                    try:
+                        offset = timezone(timedelta(hours=float(tz_q) / 4))
+                        item["startTimeLocal"] = datetime.fromtimestamp(
+                            float(start_ts), tz=offset
+                        ).isoformat()
+                    except (ValueError, OverflowError, OSError):
+                        pass
+                if item.get("duration") is None and item.get("totalTime") is not None:
+                    item["duration"] = item.get("totalTime")
+        return data
 
     async def list_all_activities(
         self,
@@ -514,7 +541,7 @@ class CorosProvider(FitnessProvider):
     async def get_activity_detail(self, label_id: str, sport_type: str = "100") -> dict[str, Any]:
         if self._mock:
             return _mock_activity_detail(label_id, sport_type)
-        if self._mcp_available():
+        if self._mcp_available() and not self._prefer_rest_reads:
             try:
                 sport_code = int(sport_type)
             except (TypeError, ValueError):
@@ -535,7 +562,7 @@ class CorosProvider(FitnessProvider):
         api_value = FILE_TYPE_API_VALUES.get(file_type.lower(), file_type)
         if self._mock:
             return f"https://example.invalid/mock/{label_id}.{file_type.lower()}"
-        if self._mcp_available() and file_type.lower() == "fit":
+        if self._mcp_available() and not self._prefer_rest_reads and file_type.lower() == "fit":
             try:
                 sport_code = int(sport_type)
             except (TypeError, ValueError):
@@ -942,7 +969,7 @@ class CorosProvider(FitnessProvider):
         return base
 
     async def profile(self) -> Any:
-        if self._mcp_available():
+        if self._mcp_available() and not self._prefer_rest_reads:
             text = _mcp_result_text(await self._call_workout_tool("queryUserInfo", {}))
             kv = _parse_kv_lines(text)
 
@@ -961,10 +988,21 @@ class CorosProvider(FitnessProvider):
                 "gender": kv.get("Gender"),
                 "source": "mcp",
             }
-        return await self.get_account()
+        account = await self.get_account()
+        if isinstance(account, dict):
+            # REST account shape -> the profile keys MCP callers saw.
+            out = dict(account)
+            if not out.get("nickName"):
+                out["nickName"] = out.get("nickname") or out.get("name")
+            if out.get("height") is None and out.get("stature") is not None:
+                out["height"] = out.get("stature")
+            if not out.get("gender") and out.get("sex") is not None:
+                out["gender"] = out.get("sex")
+            return out
+        return account
 
     async def get_summaries(self, start_date: str, end_date: str) -> Any:
-        if self._mcp_available():
+        if self._mcp_available() and not self._prefer_rest_reads:
             # queryTrainingLoadAssessment only accepts `days` (recent
             # days ending today) — startDate/endDate args are ignored
             # by the server. Translate the requested range into a
@@ -994,7 +1032,7 @@ class CorosProvider(FitnessProvider):
         return await self.get_analyse(start_date, end_date)
 
     async def get_schedule(self, start_date: str, end_date: str, **kwargs: Any) -> Any:
-        if self._mcp_available():
+        if self._mcp_available() and not self._prefer_rest_reads:
             args = {}
             if start_date:
                 args["startDate"] = _yyyymmdd(start_date)
@@ -1009,9 +1047,49 @@ class CorosProvider(FitnessProvider):
                 "scheduleList": _parse_training_schedule(text),
                 "source": "mcp",
             }
-        return await self.get_training_schedule(
+        raw = await self.get_training_schedule(
             start_date, end_date, int(kwargs.get("support_rest_exercise", 1))
         )
+        return self._normalize_rest_schedule(raw, start_date, end_date)
+
+    @staticmethod
+    def _normalize_rest_schedule(raw: Any, start_date: str, end_date: str) -> Any:
+        """REST Training Hub schedule -> facade scheduleList contract.
+
+        The raw schedule is a plan object: `entities` carry the
+        calendar placement (happenDay, idInPlan) and `programs` the
+        workout bodies keyed by idInPlan. Join them into flat
+        scheduleList entries; anything unrecognized passes through.
+        """
+        if not isinstance(raw, dict):
+            return raw
+        programs = {
+            str(pr.get("idInPlan")): pr
+            for pr in raw.get("programs") or []
+            if isinstance(pr, dict) and pr.get("idInPlan") is not None
+        }
+        entries: list[dict[str, Any]] = []
+        for ent in raw.get("entities") or []:
+            if not isinstance(ent, dict):
+                continue
+            prog = programs.get(str(ent.get("idInPlan")), {})
+            entries.append(
+                {
+                    "happenDay": ent.get("happenDay"),
+                    "idInPlan": str(ent.get("idInPlan")),
+                    "name": prog.get("name"),
+                    "workoutName": prog.get("name"),
+                    "sportType": prog.get("sportType"),
+                }
+            )
+        if entries:
+            return {
+                "startDate": _yyyymmdd(start_date),
+                "endDate": _yyyymmdd(end_date),
+                "scheduleList": entries,
+                "source": "rest",
+            }
+        return raw
 
     # -- scheduled workouts via the official COROS MCP -------------------------
     # Training Hub REST cannot author workouts; the MCP server can create,
