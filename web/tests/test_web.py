@@ -675,6 +675,10 @@ def test_coros_oauth_start_and_callback(client, monkeypatch):
     assert client.post("/api/connections/coros/oauth/start", json={}).status_code == 401
 
     register(client)
+    # Browser authorization requires an email/password connection first.
+    blocked = client.post("/api/connections/coros/oauth/start", json={"region": "en"})
+    assert blocked.status_code == 400, blocked.text
+    connect(client, "coros")  # fake connect stores an access token
     url, qs = _oauth_connect(client)
 
     assert url.startswith("https://mcpus.coros.com/oauth2/authorize?")
@@ -723,6 +727,7 @@ def test_coros_mcp_token_refresh_on_use(client, monkeypatch):
     monkeypatch.setattr(facade_module, "build_provider", capturing_build)
 
     register(client)
+    connect(client, "coros")
     _oauth_connect(client)
 
     # Force the stored MCP access token to look expired.
@@ -1258,11 +1263,12 @@ def test_coros_auth_error_is_translated(client):
     assert "settings.mcp_access_token" not in text
 
 
-def test_oauth_only_coros_serves_workouts_and_activities(client, monkeypatch):
+def test_coros_oauth_addon_serves_workouts_and_activities(client, monkeypatch):
     captured: dict = {}
     _fake_oauth(monkeypatch, captured)
     register(client)
-    _oauth_connect(client)  # COROS connection with MCP tokens only, no REST creds
+    connect(client, "coros")  # email/password (REST) connection first
+    _oauth_connect(client)  # then browser authorization as an add-on
 
     token = mcp_token(client)
     mcp_initialize(client, token)
@@ -1270,8 +1276,7 @@ def test_oauth_only_coros_serves_workouts_and_activities(client, monkeypatch):
     assert listed["count"] == 1
     assert listed["schedule"][0]["title"] == "Tempo Run"
 
-    # Activities/profile route through official MCP tools in the library,
-    # so an OAuth-only COROS connection serves them without REST creds.
+    # Activities/profile route through official MCP tools in the library.
     activities = mcp_tool(client, token, "list_activities")
     assert activities["count"] == 1
     assert activities["activities"][0]["sport"] == "running"
@@ -1688,3 +1693,14 @@ def test_coros_rest_to_canonical_roundtrip():
     assert first["steps"][1]["duration_seconds"] == 30
     assert second["steps"][0]["movement"] == "Plank"
     assert second["steps"][0]["duration_seconds"] == 45
+
+
+def test_connect_coros_requires_email_password():
+    import asyncio as _asyncio
+
+    from fitness_web.providers import connect_coros as _real_connect_coros
+
+    with pytest.raises(ProviderAuthError, match="requires email and password"):
+        _asyncio.run(_real_connect_coros(WebSettings(), {}))
+    with pytest.raises(ProviderAuthError, match="requires email and password"):
+        _asyncio.run(_real_connect_coros(WebSettings(), {"email": "a@b.c"}))

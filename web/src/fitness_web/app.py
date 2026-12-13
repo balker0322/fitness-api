@@ -315,6 +315,25 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
         db: Session = Depends(get_db),
     ):
         region = (payload or {}).get("region") or "en"
+        # Browser authorization is an add-on: email/password must be
+        # connected first (it is required to add COROS at all).
+        existing = get_connection(db, user.id, "coros")
+        has_rest_creds = False
+        if existing is not None:
+            try:
+                _creds = decrypt_creds(settings, existing)
+                has_rest_creds = bool(_creds.get("password") or _creds.get("access_token"))
+            except Exception:
+                has_rest_creds = False
+        if not has_rest_creds:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Connect COROS with your email and password first "
+                    "(required), then authorize browser access if you "
+                    "want MCP features."
+                ),
+            )
         redirect_uri = public_base(request) + "/api/connections/coros/oauth/callback"
         try:
             url, expires_at = await start_coros_oauth(db, settings, user, region, redirect_uri)

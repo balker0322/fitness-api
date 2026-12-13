@@ -1201,7 +1201,8 @@ class FitnessFacade:
         if native_id in self._tombstone_ids(provider_name):
             return {"id": opaque_id, "date": refs.get("date"), "deleted": True}
         if provider_name == "coros":
-            # REST strength entries can be truly removed upstream.
+            # REST (email/password) removal works for any calendar
+            # entry, MCP-created or REST-created (live-verified).
             _rest_id = str(refs.get("id_in_plan") or "")
             if self._coros_has_rest_creds() and _rest_id.isdigit() and refs.get("date"):
                 try:
@@ -1211,7 +1212,7 @@ class FitnessFacade:
                     )
                 except Exception:
                     _entry = None
-                if _entry is not None and int(_entry.get("sportType") or 0) == 4:
+                if _entry is not None:
                     removed = await self._execute(
                         provider_name,
                         lambda p: p.remove_scheduled_workout_rest(

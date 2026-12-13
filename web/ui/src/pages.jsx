@@ -432,7 +432,7 @@ export function AccountsPage({ me, reloadMe }) {
           <button className="btn primary" type="submit" disabled={busy}>{submitLabel}</button>
         </div>
         <p className="muted small" style={{ margin: 0 }}>
-          Credentials are encrypted at rest and used to sign in to COROS Training Hub (REST), which also enables strength workouts that the official MCP cannot express. Browser authorization below remains available for MCP features.
+          Credentials are encrypted at rest and used to sign in to COROS Training Hub (REST), which also enables strength workouts and calendar removal that the official MCP cannot express. After connecting, browser authorization can be added for MCP features.
         </p>
       </div>
     </form>
@@ -471,13 +471,13 @@ export function AccountsPage({ me, reloadMe }) {
             </div>
           ) : (
             <div className="stack" style={{ gap: 14, marginTop: 14 }}>
+              <p className="muted small" style={{ margin: 0 }}>
+                Email and password are required to connect COROS.
+              </p>
               {corosPasswordForm('Connect COROS')}
               <p className="muted small" style={{ margin: 0 }}>
-                Or sign in with COROS in your browser and allow access. No password is stored.
+                After connecting, you can optionally authorize browser access above for MCP run/cycle/trail features.
               </p>
-              <div>
-                <button className="btn" onClick={corosAuthorize}>Authorize with COROS</button>
-              </div>
             </div>
           )}
         </section>

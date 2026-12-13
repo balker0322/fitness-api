@@ -191,9 +191,19 @@ def delete_connection(session, user_id: int, provider_name: str) -> bool:
 
 
 async def connect_coros(web: WebSettings, payload: dict[str, Any]) -> tuple[dict[str, Any], str | None, str | None]:
-    """Validate COROS credentials; return (creds to store, email, user_id)."""
+    """Validate COROS credentials; return (creds to store, email, user_id).
+
+    Email/password is required to add a COROS connection: it backs
+    Training Hub REST (strength, calendar removal, token refresh).
+    Browser MCP authorization is an additional step afterwards.
+    """
     email = (payload.get("email") or "").strip()
     password = payload.get("password") or ""
+    if not email or not password:
+        raise ProviderAuthError(
+            "COROS requires email and password to connect. "
+            "Enter your COROS email and password."
+        )
     access_token = (payload.get("access_token") or "").strip()
     region = payload.get("region") or "en"
     provider = CorosProvider(
@@ -447,6 +457,13 @@ async def complete_coros_oauth(
             creds = decrypt_creds(web, existing)
         except Exception:
             pass
+    if not (creds.get("password") or creds.get("access_token")):
+        # Email/password is required to add COROS; browser-only
+        # authorization must not create a bare MCP-only connection.
+        raise ValueError(
+            "Connect COROS with your email and password first "
+            "(required), then authorize browser access."
+        )
     creds = _apply_token_response(creds, tokens)
     creds["region"] = creds.get("region") or pending.region
     creds["mcp_issuer"] = pending.issuer
