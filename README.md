@@ -38,7 +38,8 @@ open http://127.0.0.1:18001
 1. **Create your account** (registration is open on a fresh deploy —
    put it behind your own auth/reverse proxy if you expose it).
 2. **Connect accounts** on the Accounts page:
-   - **COROS** — “Authorize with COROS” (browser sign-in; no password stored).
+   - **COROS** — email + password (encrypted at rest in the app database;
+     used for Training Hub REST).
    - **Garmin** — email + password (encrypted at rest in the app database).
    - Connect both: reads merge across accounts automatically.
 3. **Browse** — Overview, Activities (filters + paging), Workouts,
@@ -55,7 +56,7 @@ Data persists in the `web-data` Docker volume (SQLite by default).
 | `MINK_WEB_SECRET_KEY` | `change-me-local-dev` | Derives credential-encryption + signing keys. **Set a long random value in production; changing it later makes stored provider credentials unreadable.** |
 | `MINK_WEB_DATABASE_URL` | `sqlite:////data/fitness-web.db` | Any SQLAlchemy URL (e.g. Postgres) |
 | `MINK_WEB_PROVIDER_MOCK` | `auto` | `auto` = mock data only when unconfigured, `1` = always mock, `0` = never mock |
-| `MINK_WEB_PUBLIC_BASE_URL` | *(derived)* | Public origin, e.g. `https://mink.example.com` — needed so the COROS OAuth redirect and MCP links point at the right place when deployed |
+| `MINK_WEB_PUBLIC_BASE_URL` | *(derived)* | Public origin, e.g. `https://mink.example.com` — used in sign-in guidance and MCP endpoint URLs; derived from request headers (Host / X-Forwarded-Proto) when unset |
 
 For a public deployment, terminate TLS in front of the app (reverse
 proxy) and set `MINK_WEB_PUBLIC_BASE_URL` accordingly.
