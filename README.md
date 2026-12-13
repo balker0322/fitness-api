@@ -1,84 +1,126 @@
-# fitness-api
+# fitness-web
 
-Python library for **COROS** and **Garmin Connect** fitness data. One async
-provider class per source; your app owns users, auth, and credential storage,
-and constructs one provider per connected user.
+One web app for all your fitness accounts. Connect **COROS** and/or
+**Garmin** (one account per provider — connect both at once), browse your
+merged activities, workout library and schedule, and expose everything
+to AI assistants through a per-user MCP server.
+
+```
+┌─────────────┐   ┌──────────────────┐   ┌──────────────┐
+│ React       │──▶│ fitness-web      │──▶│ library/     │
+│ dashboard   │   │ accounts, creds, │   │ COROS MCP +  │
+│ (web/ui)    │◀──│ MCP endpoint     │◀──│ Garmin API   │
+└─────────────┘   └──────────────────┘   └──────────────┘
+```
+
+Terminology is consistent everywhere (dashboard, API, MCP):
+
+- **Activities** — recorded, completed workouts.
+- **Workouts** — saved, reusable templates in your library.
+- **Schedule** — planned occurrences of workouts on calendar dates.
+
+## Quick start (Docker)
+
+Prereqs: Docker with Compose.
 
 ```bash
-uv add "fitness-api @ git+https://github.com/balker0322/fitness-api.git"
+git clone https://github.com/balker0322/fitness-api.git
+cd fitness-api
+cp .env.example .env        # set FITNESS_WEB_SECRET_KEY to a long random value
+docker compose up -d --build
+open http://127.0.0.1:18001
 ```
 
-(Once published to PyPI this becomes simply `uv add fitness-api`.)
+1. **Create your account** (registration is open on a fresh deploy —
+   put it behind your own auth/reverse proxy if you expose it).
+2. **Connect accounts** on the Accounts page:
+   - **COROS** — “Authorize with COROS” (browser sign-in; no password stored).
+   - **Garmin** — email + password (encrypted at rest in the app database).
+   - Connect both: reads merge across accounts automatically.
+3. **Browse** — Overview, Activities (filters + paging), Workouts,
+   Schedule.
 
-## Quick start
+Data persists in the `web-data` Docker volume (SQLite by default).
+`docker compose down` keeps it; `docker compose down -v` wipes it.
 
-```python
-import asyncio
+### Configuration (`.env`)
 
-from fitness_api import CorosProvider, GarminProvider
-from fitness_api.config import CorosSettings, GarminSettings
-
-
-async def main() -> None:
-    # COROS: pass the connected user's access token (from your database)
-    coros = CorosProvider(CorosSettings(region="eu", access_token=user.coros_token))
-    activities = await coros.list_activities(page=1, size=20)
-    print(activities["dataList"])
-
-    # Garmin: pass the user's stored tokenstore blob, persist the refreshed one
-    garmin = GarminProvider(GarminSettings(tokenstore_json=user.garmin_blob))
-    await garmin.startup()
-    profile = await garmin.profile()
-    user.garmin_blob = garmin.tokenstore_json
-
-
-asyncio.run(main())
-```
-
-## Providers at a glance
-
-| | COROS | Garmin Connect |
+| Variable | Default | Purpose |
 |---|---|---|
-| Construct with | `CorosSettings(region="en"\|"eu"\|"cn", access_token=...)` | `GarminSettings(tokenstore_json=...)` or `token_dir=...` |
-| Login | `await login(email, password)` → store the returned token | `await login(email, password)` → store `provider.tokenstore_json` |
-| Reads | Activities, analysis, dashboard, HRV/sleep, schedules | Activities, profile, wellness (sleep/HRV/stress), stats |
-| Uploads | `.fit` / `.tcx` | `.fit` / `.tcx` / `.gpx` |
+| `WEB_PORT` | `18001` | Host port (app listens on 8000 in-container) |
+| `FITNESS_WEB_SECRET_KEY` | `change-me-local-dev` | Derives credential-encryption + signing keys. **Set a long random value in production; changing it later makes stored provider credentials unreadable.** |
+| `FITNESS_WEB_DATABASE_URL` | `sqlite:////data/fitness-web.db` | Any SQLAlchemy URL (e.g. Postgres) |
+| `FITNESS_WEB_PROVIDER_MOCK` | `auto` | `auto` = mock data only when unconfigured, `1` = always mock, `0` = never mock |
+| `FITNESS_WEB_PUBLIC_BASE_URL` | *(derived)* | Public origin, e.g. `https://fitness.example.com` — needed so the COROS OAuth redirect and MCP links point at the right place when deployed |
 
-All methods are async. Failures raise `ProviderAuthError` (401),
-`ProviderHttpError` (upstream HTTP error), or `ProviderNotSupportedError` —
-map them to your own responses. For tests, set `mock_mode="1"` in settings
-to run against built-in fake data (no network, no credentials).
+For a public deployment, terminate TLS in front of the app (reverse
+proxy) and set `FITNESS_WEB_PUBLIC_BASE_URL` accordingly.
 
-Scheduled workouts (COROS only, via the official COROS MCP — needs an MCP OAuth token in `COROS_MCP_ACCESS_TOKEN` / `settings.mcp_access_token`):
+## MCP server
 
-```python
-await coros.create_workout(course)                    # save to the workout library
-await coros.create_workout(course, date="20261220")   # straight onto the calendar
-await coros.update_workout(workout_id, course)
-await coros.schedule_workout(workout_id, "20261220")
-workouts = await coros.list_workouts(sport_type=1)
+Settings → **Generate token** gives you a personal endpoint:
+
+```
+https://your-host/mcp/<token>
 ```
 
-`course` is the MCP workout object (name, sport, sections, targets) — see the [official MCP tool guide](https://github.com/coroslab/COROS-MCP/blob/main/docs/en/tools.md#training-plans-and-workouts). COROS upstream has no delete tool: `delete_workout` returns 501 (delete in the COROS app). Garmin supports the full set including `delete_workout` natively — there `course` is the full Garmin workout JSON (the shape `get_workout` returns), and `create_workout(course, date=...)` uploads then schedules (dates accept `yyyyMMdd` or `yyyy-MM-dd`).
+Point any MCP client at it, e.g.:
 
-## Optional HTTP server
-
-The same library ships a FastAPI server with a browser test UI:
-
-```bash
-uv add "fitness-api[server] @ git+https://github.com/balker0322/fitness-api.git"
-uvicorn fitness_api.server:app        # http://127.0.0.1:8000
+```json
+{
+  "mcpServers": {
+    "fitness": { "url": "https://your-host/mcp/<token>" }
+  }
+}
 ```
 
-Or via Docker (credentials from `.env`, see `.env.example`):
+The token is shown once; regenerating revokes the previous one. There
+are no provider names, ids, or credentials in anything the server
+returns — ids are opaque and signed per user. Tools:
 
-```bash
-docker compose up --build
+| Tool | Term |
+|---|---|
+| `get_capabilities` | connection state + what’s available |
+| `connect_account` | start browser authorization when required |
+| `get_profile` | one profile per connected account |
+| `list_activities` / `get_activity` | **activities**, merged across accounts |
+| `list_workouts` / `get_workout` / `create_workout` / `update_workout` / `delete_workout` | **workout** templates |
+| `schedule_workout` / `list_schedule` | **schedule** occurrences |
+
+Reads (`list_*`, `get_profile`) aggregate **all** connected accounts.
+Writes (`create_workout`) go to your **default account** (Accounts page).
+
+## Repository layout
+
 ```
+docker-compose.yml   # the web app — the product
+web/                 # FastAPI app + React UI (web/ui, built by the Dockerfile)
+library/             # internal Python utility: COROS/Garmin providers
+```
+
+`library/` is a utility of the web app, not a separate deployable:
+[`library/README.md`](library/README.md) covers using it directly and
+its optional dev server.
 
 ## Development
 
 ```bash
-uv sync --extra server
-uv run pytest
+# backend tests
+cd web && uv run pytest
+cd library && uv run pytest
+
+# UI dev server (proxies /api to a running app on :18001)
+cd web/ui && npm install && npm run dev
+
+# rebuild the app
+docker compose up -d --build
 ```
+
+## Security notes
+
+- Provider credentials are encrypted at rest with keys derived from
+  `FITNESS_WEB_SECRET_KEY`; MCP tokens are stored hashed.
+- COROS connects via official OAuth (browser authorization) — the app
+  never sees your COROS password in that flow.
+- Keep `.env` out of git (it is gitignored) and serve over HTTPS when
+  the app is reachable from the internet.
