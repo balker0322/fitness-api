@@ -20,6 +20,7 @@ from fitness_web.canonical import (
     canonical_to_coros,
     canonical_to_garmin,
     coros_to_canonical,
+    garmin_to_canonical,
 )
 from fitness_web.config import WebSettings
 from fitness_web.facade import DELETED_MARKER
@@ -594,7 +595,10 @@ def test_canonical_translators():
     )
     garmin = canonical_to_garmin(w)
     assert garmin["workoutName"] == "Mix"
-    assert garmin["workoutSegments"][1]["workoutSteps"][0]["type"] == "RepeatGroupDTO"
+    # Garmin single-sport workouts have one segment; the canonical
+    # repeat segment becomes a RepeatGroupDTO inside it.
+    assert len(garmin["workoutSegments"]) == 1
+    assert garmin["workoutSegments"][0]["workoutSteps"][1]["type"] == "RepeatGroupDTO"
 
     coros = canonical_to_coros(w)
     # COROS MCP course schema: courseName/courseDescription, single-target
@@ -955,6 +959,166 @@ def test_scheduled_status_missed_and_scheduled_unit():
         "scheduled",
         None,
     )
+
+
+def _pace_workout() -> WorkoutInput:
+    return WorkoutInput(
+        name="Pace Intervals",
+        sport="running",
+        segments=[
+            {"steps": [{"kind": "duration", "duration_seconds": 600, "intensity": "warmup"}]},
+            {
+                "repeat": 4,
+                "steps": [
+                    {
+                        "kind": "distance",
+                        "distance_meters": 1000,
+                        "intensity": "interval",
+                        "pace_min_seconds_per_km": 270,
+                        "pace_max_seconds_per_km": 300,
+                    },
+                    {"kind": "duration", "duration_seconds": 90, "intensity": "recovery"},
+                ],
+            },
+        ],
+    )
+
+
+def test_canonical_pace_targets_coros_roundtrip_codes():
+    course = canonical_to_coros(_pace_workout())
+    interval = course["sections"][1]
+    assert interval["intensityType"] == 2
+    assert interval["intensityValueStart"] == 270
+    assert interval["intensityValueEnd"] == 300
+    # Repeat expansion carries the pace target to every interval.
+    assert course["sections"][3]["intensityValueStart"] == 270
+
+    back = coros_to_canonical(course)
+    steps = [s for seg in back["segments"] for s in seg["steps"]]
+    paced = [s for s in steps if s.get("pace_min_seconds_per_km") is not None]
+    assert paced
+    assert paced[0]["pace_min_seconds_per_km"] == 270.0
+    assert paced[0]["pace_max_seconds_per_km"] == 300.0
+
+
+def test_canonical_pace_targets_garmin_roundtrip():
+    import json
+
+    native = canonical_to_garmin(_pace_workout())
+    text = json.dumps(native)
+    assert "pace.zone" in text
+
+    def _walk(o):
+        if isinstance(o, dict):
+            if (o.get("targetType") or {}).get("workoutTargetTypeKey") == "pace.zone":
+                # Garmin stores fast bound first; reversed is rejected.
+                assert o["targetValueOne"] > o["targetValueTwo"]
+            for v in o.values():
+                _walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                _walk(v)
+
+    _walk(native)
+    back = garmin_to_canonical(native)
+    steps = [s for seg in back["segments"] for s in seg["steps"]]
+    paced = [s for s in steps if s.get("pace_min_seconds_per_km") is not None]
+    assert paced
+    assert paced[0]["pace_min_seconds_per_km"] == 270.0
+    assert paced[0]["pace_max_seconds_per_km"] == 300.0
+
+
+def test_canonical_garmin_multisegment_step_orders_unique():
+    native = canonical_to_garmin(_pace_workout())
+    # Single-sport Garmin workouts must have exactly one segment.
+    assert len(native["workoutSegments"]) == 1
+    orders = []
+
+    def _walk(o):
+        if isinstance(o, dict):
+            if o.get("type") in ("ExecutableStepDTO", "RepeatGroupDTO"):
+                orders.append(o.get("stepOrder"))
+            for v in o.values():
+                _walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                _walk(v)
+
+    _walk(native)
+    assert orders and len(orders) == len(set(orders)), orders
+
+
+def test_canonical_pace_target_validation():
+    with pytest.raises(Exception):
+        WorkoutInput(
+            name="Bad Pace",
+            sport="running",
+            segments=[
+                {
+                    "steps": [
+                        {
+                            "kind": "duration",
+                            "duration_seconds": 60,
+                            "pace_min_seconds_per_km": 270,
+                        }
+                    ]
+                }
+            ],
+        )
+    with pytest.raises(Exception):
+        WorkoutInput(
+            name="Bad Pace Order",
+            sport="running",
+            segments=[
+                {
+                    "steps": [
+                        {
+                            "kind": "duration",
+                            "duration_seconds": 60,
+                            "pace_min_seconds_per_km": 300,
+                            "pace_max_seconds_per_km": 270,
+                        }
+                    ]
+                }
+            ],
+        )
+
+
+def test_mcp_coros_scheduled_create_with_pace_target(client):
+    register(client)
+    connect(client, "coros")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+    result = mcp_tool(
+        client,
+        token,
+        "coros_create_scheduled_workout",
+        {
+            "name": "Pace Intervals",
+            "sport": "running",
+            "date": "2026-12-22",
+            "segments": [
+                {"steps": [{"kind": "duration", "duration_seconds": 600, "intensity": "warmup"}]},
+                {
+                    "repeat": 2,
+                    "steps": [
+                        {
+                            "kind": "distance",
+                            "distance_meters": 1000,
+                            "intensity": "interval",
+                            "pace_min_seconds_per_km": 270,
+                            "pace_max_seconds_per_km": 300,
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+    assert result["workout"]["name"] == "Pace Intervals"
+    sections = FAKES["coros"].created_course["sections"]
+    assert sections[1]["intensityType"] == 2
+    assert sections[1]["intensityValueStart"] == 270
+    assert sections[1]["intensityValueEnd"] == 300
 
 
 def test_coros_auth_error_is_translated(client):

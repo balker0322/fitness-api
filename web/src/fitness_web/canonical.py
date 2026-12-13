@@ -203,14 +203,17 @@ def _garmin_step(step: StepInput, order: int):
         else:
             built = create_interval_step(seconds, order)
     if step.pace_min_seconds_per_km is not None and step.pace_max_seconds_per_km is not None:
-        # Garmin pace targets are speeds in m/s: lower = slowest pace.
+        # Garmin pace targets are speeds in m/s. Real templates store
+        # targetValueOne as the FAST bound (higher m/s) and
+        # targetValueTwo as the slow bound; displayOrder matches the
+        # pace.zone type id (6). Reversed bounds are rejected (400).
         built.targetType = {
             "workoutTargetTypeId": 6,  # TargetType.PACE_ZONE
             "workoutTargetTypeKey": "pace.zone",
-            "displayOrder": 1,
+            "displayOrder": 6,
         }
-        built.targetValueOne = 1000.0 / float(step.pace_max_seconds_per_km)
-        built.targetValueTwo = 1000.0 / float(step.pace_min_seconds_per_km)
+        built.targetValueOne = 1000.0 / float(step.pace_min_seconds_per_km)
+        built.targetValueTwo = 1000.0 / float(step.pace_max_seconds_per_km)
     return built
 
 
@@ -239,16 +242,29 @@ def canonical_to_garmin(w: WorkoutInput) -> dict[str, Any]:
     sport_type = _garmin_sport_type(w.sport)
 
     estimated = 0.0
-    segments = []
-    for idx, seg in enumerate(w.segments):
-        steps = [_garmin_step(st, order) for order, st in enumerate(seg.steps, start=1)]
+    # Garmin allows multiple workout segments only for multisport;
+    # a single-sport workout is ONE segment holding every step and
+    # repeat group, with step orders unique across the workout
+    # (repeat groups occupy an order too).
+    all_steps = []
+    next_order = 1
+    for seg in w.segments:
+        group_order = None
         if seg.repeat and seg.repeat > 1:
-            steps = [create_repeat_group(seg.repeat, steps, 1)]
-        segments.append(
-            WorkoutSegment(segmentOrder=idx + 1, sportType=sport_type, workoutSteps=steps)
-        )
+            group_order = next_order
+            next_order += 1
+        steps = []
+        for st in seg.steps:
+            steps.append(_garmin_step(st, next_order))
+            next_order += 1
+        if group_order is not None:
+            steps = [create_repeat_group(seg.repeat, steps, group_order)]
+        all_steps.extend(steps)
         seg_seconds = sum(float(st.duration_seconds or 0) for st in seg.steps)
         estimated += seg_seconds * max(seg.repeat, 1)
+    segments = [
+        WorkoutSegment(segmentOrder=1, sportType=sport_type, workoutSteps=all_steps)
+    ]
 
     workout = cls(
         workoutName=w.name,
@@ -299,6 +315,19 @@ def canonical_to_coros(w: WorkoutInput) -> dict[str, Any]:
                 section["targetValue"] = int(st.distance_meters or 0)
             else:  # lap -> free mode, no target value
                 section["targetType"] = 4
+            if (
+                st.pace_min_seconds_per_km is not None
+                and st.pace_max_seconds_per_km is not None
+            ):
+                # COROS pace intensity (schema probed live): type 2,
+                # values are pace bounds in sec/km (start=fast, end=slow).
+                section["intensityType"] = 2
+                section["intensityValueStart"] = int(
+                    round(st.pace_min_seconds_per_km)
+                )
+                section["intensityValueEnd"] = int(
+                    round(st.pace_max_seconds_per_km)
+                )
             seg_sections.append(section)
         for _ in range(max(seg.repeat, 1)):
             sections.extend(dict(s) for s in seg_sections)
@@ -349,9 +378,9 @@ def garmin_to_canonical(native: dict[str, Any]) -> dict[str, Any]:
             v1, v2 = step.get("targetValueOne"), step.get("targetValueTwo")
             try:
                 if v1 and v2:
-                    # Values are speeds in m/s (one=slow bound, two=fast).
-                    out["pace_min_seconds_per_km"] = round(1000.0 / float(v2), 2)
-                    out["pace_max_seconds_per_km"] = round(1000.0 / float(v1), 2)
+                    # Values are speeds in m/s (one=fast bound, two=slow).
+                    out["pace_min_seconds_per_km"] = round(1000.0 / float(v1), 2)
+                    out["pace_max_seconds_per_km"] = round(1000.0 / float(v2), 2)
             except (TypeError, ValueError, ZeroDivisionError):
                 pass
         return out
@@ -470,6 +499,15 @@ def _coros_mcp_step(section: dict[str, Any]) -> dict[str, Any]:
         step.update(kind="distance", distance_meters=value)
     else:
         step.update(kind="lap")
+    if section.get("intensityType") == 2:
+        # Pace intensity: sec/km bounds (start=fast/min, end=slow/max).
+        start, end = section.get("intensityValueStart"), section.get("intensityValueEnd")
+        try:
+            if start is not None and end is not None:
+                step["pace_min_seconds_per_km"] = float(start)
+                step["pace_max_seconds_per_km"] = float(end)
+        except (TypeError, ValueError):
+            pass
     return step
 
 

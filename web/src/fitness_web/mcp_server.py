@@ -189,9 +189,12 @@ def build_mcp_server() -> FastMCP:
         via repeats, e.g. warmup segment, then {"repeat": 5, "steps":
         [{"kind": "duration", "duration_seconds": 180, "intensity":
         "interval"}, {"kind": "duration", "duration_seconds": 90,
-        "intensity": "recovery"}]}, then a cooldown segment. Note:
-        steps have no pace/heart-rate/cadence/power targets — only
-        kind (duration/distance/lap/open), its value, and intensity.
+        "intensity": "recovery"}]}, then a cooldown segment. Steps
+        may carry an absolute pace target via both
+        "pace_min_seconds_per_km" (fast bound, e.g. 270 = 4:30/km)
+        and "pace_max_seconds_per_km" (slow bound, e.g. 300 = 5:00/km);
+        supported on Garmin and COROS. There are no
+        heart-rate/cadence/power targets.
         Sport: running,
         cycling, trail_running, swimming, strength, walking, hiking,
         or other (COROS supports running/cycling/trail_running).
