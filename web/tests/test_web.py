@@ -535,6 +535,14 @@ def test_mcp_initialize_and_tools_list(client):
     delete_tool = next(t for t in tools if t["name"] == "delete_scheduled_workout")
     assert "Training Hub REST" in delete_tool["description"]
     assert "DELETED: " not in delete_tool["description"]
+    descriptions = {t["name"]: t["description"] for t in tools}
+    assert "workout-template library" in descriptions["get_capabilities"]
+    assert "provider detail payload" in descriptions["get_activity"]
+    assert "full details" not in descriptions["get_activity"]
+    assert "on Garmin, movements" in descriptions["create_scheduled_workout"]
+    assert "COROS endurance steps" in descriptions["create_scheduled_workout"]
+    assert "may return a new id" in descriptions["update_scheduled_workout"]
+    assert "exact canonical sport" in descriptions["list_activities"]
     # No workout-template library in the MCP toolset anymore.
     assert names.isdisjoint(
         {

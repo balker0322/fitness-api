@@ -104,10 +104,12 @@ def build_mcp_server() -> FastMCP:
 
     @mcp.tool()
     async def get_capabilities() -> dict[str, Any]:
-        """Describe the connected account: whether it's connected,
-        whether authorization is still valid, and which operations
-        (profile, activities, scheduled workouts) are available. Call this to learn what's
-        possible before attempting an operation.
+        """Describe the connected accounts abstractly: whether any
+        account is connected and authorized, plus merged capability
+        flags across accounts. Call this to learn what's possible
+        before attempting an operation. The ``workouts`` flags describe
+        app-level workout operations; this MCP server exposes scheduled
+        workouts rather than a separate workout-template library.
 
         Terminology used by all tools: activities are recorded
         (completed) workouts; scheduled workouts are planned workouts
@@ -136,9 +138,11 @@ def build_mcp_server() -> FastMCP:
         """List recent activities — recorded (completed) workouts — from
         all connected accounts, merged and newest first.
 
-        Dates are yyyy-mm-dd. Sport is a canonical name such as running,
-        cycling, or swimming. Returns summaries with opaque ids; pass an
-        id to get_activity for details.
+        Dates are yyyy-mm-dd. The optional sport argument filters by
+        exact canonical sport (running, cycling, trail_running,
+        swimming, strength, walking, hiking, or other). Returns
+        summaries with opaque ids; pass an id to get_activity for
+        details.
         """
         return await _run(
             lambda f: f.list_activities(
@@ -148,7 +152,8 @@ def build_mcp_server() -> FastMCP:
 
     @mcp.tool()
     async def get_activity(activity_id: str) -> dict[str, Any]:
-        """Get full details for one activity by the id from list_activities."""
+        """Read one activity's provider detail payload by the opaque id
+        returned by list_activities. Sensitive fields are removed."""
         return await _run(lambda f: f.get_activity(activity_id))
 
     # -- scheduled workouts ---------------------------------------------------
@@ -178,7 +183,8 @@ def build_mcp_server() -> FastMCP:
         description: str | None = None,
         provider: str | None = None,
     ) -> dict[str, Any]:
-        """Create a custom workout directly on a calendar date.
+        """Create a custom workout directly on a calendar date
+        (yyyy-mm-dd).
 
         Segments use the canonical workout shape, e.g.
         [{"steps": [{"kind": "duration", "duration_seconds": 600,
@@ -195,17 +201,18 @@ def build_mcp_server() -> FastMCP:
         OR a single "pace_seconds_per_km" (e.g. 330 for 5:30/km),
         which expands to a +-15 s/km range automatically — prefer
         the single field when the user names one pace. Supported on
-        Garmin and COROS. There are no heart-rate/cadence/power
-        targets.
+        Garmin and COROS endurance steps. There are no
+        heart-rate/cadence/power targets.
 
-        Strength workouts (sport "strength"): movements are plain
-        guide comments, not provider-tagged exercises. Timed steps:
-        {"kind": "duration", "duration_seconds": 45, "movement":
-        "Plank"}. Rep-based steps: {"kind": "reps", "reps": 12,
-        "movement": "Squat"} — these become manual end-steps (the
-        athlete presses the lap button when the reps are done), and
-        the movement text may itself carry the target range, e.g.
-        "movement": "Squat 8-12 reps". Every exercise step must
+        Strength workouts (sport "strength"): on Garmin, movements
+        are plain guide comments, not provider-tagged exercises.
+        Timed steps: {"kind": "duration", "duration_seconds": 45,
+        "movement": "Plank"}. Rep-based steps: {"kind": "reps",
+        "reps": 12, "movement": "Squat"} — on Garmin these become
+        manual end-steps (the athlete presses the lap button when
+        the reps are done), and the movement text may itself carry
+        the target range, e.g. "movement": "Squat 8-12 reps".
+        Every exercise step must
         name its movement. Use segment "repeat" for sets and
         duration steps with intensity "rest"/"recovery" between
         exercises. Example circuit: {"repeat": 3, "steps":
@@ -262,7 +269,8 @@ def build_mcp_server() -> FastMCP:
     ) -> dict[str, Any]:
         """Create a custom workout directly on a date in the connected
         Garmin account only. Same segment shape as
-        create_scheduled_workout. Returns the scheduled workout id."""
+        create_scheduled_workout, including the full canonical sport
+        list. Returns the scheduled workout id."""
         return await _create_scheduled("garmin", name, sport, segments, date, description)
 
     @mcp.tool()
@@ -291,7 +299,7 @@ def build_mcp_server() -> FastMCP:
         provider: str | None = None,
     ) -> dict[str, Any]:
         """Read one scheduled workout in full (name, sport, segments)
-        by the id from list_schedule or a create tool. The result
+        by the id from list_schedule or a create/update tool. The result
         includes a completion "status" (completed/scheduled/missed;
         see list_schedule).
 
@@ -316,10 +324,11 @@ def build_mcp_server() -> FastMCP:
         description: str | None = None,
         provider: str | None = None,
     ) -> dict[str, Any]:
-        """Replace a scheduled workout's full content in place. Same
-        segment shape as create_scheduled_workout. The workout stays
-        on its date — to move it, delete it and create it on the new
-        date.
+        """Replace a scheduled workout's full content. Same segment
+        shape as create_scheduled_workout. The workout stays on its
+        date — to move it, delete it and create it on the new date.
+        Use the returned scheduled workout id for later calls: a COROS
+        update replaces the calendar entry and may return a new id.
 
         provider: optional "coros" or "garmin" safety check — the id
         already identifies its account, so when given it must match.
