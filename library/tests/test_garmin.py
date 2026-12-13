@@ -105,10 +105,12 @@ def test_upload_mock_and_bad_extension():
 
 
 def test_unsupported_capabilities_return_501():
+    # Schedule reading is supported (mock entry); other capabilities are not.
     r = client.get(
         f"{P}/training/schedule", params={"startDate": "20260101", "endDate": "20260107"}
     )
-    assert r.status_code == 501
+    assert r.status_code == 200
+    assert r.json()["scheduleList"]
 
     # Credential-accepting routes don't exist on any provider.
     r = client.post(f"{P}/auth/token", json={"accessToken": "whatever"})
@@ -194,6 +196,23 @@ def test_workouts_mock_crud():
 
     r = client.delete(f"{P}/workouts/{created_id}")
     assert r.status_code == 200 and r.json()["ok"] is True
+
+
+def test_scheduled_workout_mock_schedule_and_unschedule():
+    import asyncio
+
+    from fitness_api.config import GarminSettings
+    from fitness_api.providers.garmin.client import GarminProvider
+
+    provider = GarminProvider(GarminSettings())
+    schedule = asyncio.run(provider.get_schedule("2026-12-20", "2026-12-27"))
+    entry = schedule["scheduleList"][0]
+    assert entry["date"] == "2026-12-20"
+    assert entry["workoutId"]
+    assert entry["scheduledId"]
+
+    result = asyncio.run(provider.unschedule_workout(entry["scheduledId"]))
+    assert result["mock"] is True
 
 
 def test_workouts_validation():

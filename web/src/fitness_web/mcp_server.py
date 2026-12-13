@@ -1,9 +1,15 @@
 """Per-user MCP server: merged reads and provider-targeted writes.
 
+Workouts here are scheduled workouts — planned occurrences on
+calendar dates. There is deliberately no workout-template library in
+this toolset: create a custom workout directly on a date, read the
+schedule, then modify scheduled workouts in place.
+
 Read tools aggregate every connected account. Write tools always
 target exactly one account — an explicitly selected provider, a
-dedicated provider tool, the account encoded in a workout id, or the
-user's default account for creates — and never fan out to all accounts.
+dedicated provider tool, the account encoded in a scheduled workout
+id, or the user's default account for creates — and never fan out
+to all accounts.
 
 A fresh FastMCP instance is built per FastAPI app (its streamable-HTTP
 session manager can only run once per process). The HTTP middleware
@@ -100,13 +106,13 @@ def build_mcp_server() -> FastMCP:
     async def get_capabilities() -> dict[str, Any]:
         """Describe the connected fitness account: whether it's connected,
         whether authorization is still valid, and which operations
-        (profile, activities, workout templates, schedule reading,
-        browser authorization) are available. Call this to learn what's
+        (profile, activities, scheduled workouts, browser
+        authorization) are available. Call this to learn what's
         possible before attempting an operation.
 
         Terminology used by all tools: activities are recorded
-        (completed) workouts; workouts are saved templates; the
-        schedule holds planned workout occurrences on calendar dates."""
+        (completed) workouts; scheduled workouts are planned workouts
+        on calendar dates (read them with list_schedule)."""
         return await _run(lambda f: f.get_capabilities())
 
     @mcp.tool()
@@ -146,270 +152,163 @@ def build_mcp_server() -> FastMCP:
         """Get full details for one activity by the id from list_activities."""
         return await _run(lambda f: f.get_activity(activity_id))
 
-    @mcp.tool()
-    async def list_workouts() -> dict[str, Any]:
-        """List saved workout templates from all connected accounts'
-        workout libraries.
+    # -- scheduled workouts ---------------------------------------------------
+    # Workouts are planned occurrences on dates. Reads merge every
+    # connected account; writes target exactly one account.
 
-        Templates are reusable workout definitions. A template placed
-        on a calendar date appears in list_schedule, not here; an
-        empty library does not mean the schedule is empty.
-        """
-        return await _run(lambda f: f.list_workouts())
-
-    @mcp.tool()
-    async def get_workout(workout_id: str) -> dict[str, Any]:
-        """Get one saved workout template in canonical form, by the id
-        from list_workouts."""
-        return await _run(lambda f: f.get_workout(workout_id))
-
-    @mcp.tool()
-    async def create_workout(
+    async def _create_scheduled(
+        provider: str | None,
         name: str,
         sport: str,
         segments: list[dict[str, Any]],
-        date: str | None = None,
-        description: str | None = None,
-        provider: str | None = None,
-    ) -> dict[str, Any]:
-        """Create a structured workout template and optionally schedule it.
-
-        sport: running, cycling, trail_running, swimming, strength,
-        walking, hiking, or other.
-        segments: [{"name": optional, "repeat": int (default 1), "steps": [
-          {"kind": "duration", "duration_seconds": 60, "intensity": "warmup"},
-          {"kind": "distance", "distance_meters": 400, "intensity": "interval"},
-          {"kind": "lap"}]}]
-        intensity: warmup, interval, recovery, cooldown, rest, or active.
-        date: optional yyyy-mm-dd; when given, a scheduled occurrence
-        of the new workout is also placed on the schedule for that
-        date (visible via list_schedule).
-        provider: optional "coros" or "garmin". Creation targets only
-        that one connected account — it is never pushed to all
-        providers. When omitted, the user's default connected account
-        is used.
-        """
-        workout = _workout(name, sport, segments, description=description)
-        return await _with_provider(
-            _run(lambda f: f.create_workout(workout, date=date, provider=provider)),
-            provider,
-        )
-
-    @mcp.tool()
-    async def update_workout(
-        workout_id: str,
-        name: str,
-        sport: str,
-        segments: list[dict[str, Any]],
-        description: str | None = None,
-        provider: str | None = None,
-    ) -> dict[str, Any]:
-        """Replace a saved workout template's full content. Same shape
-        as create_workout. (Already-scheduled occurrences are not
-        changed by editing the template.)
-
-        provider: optional "coros" or "garmin" safety check. The
-        workout id already identifies its account, so when provider is
-        given it must match that account; the update is applied only
-        to that one account.
-        """
-        workout = _workout(name, sport, segments, description=description)
-        return await _with_provider(
-            _run(lambda f: f.update_workout(workout_id, workout, provider=provider)),
-            provider,
-        )
-
-    @mcp.tool()
-    async def schedule_workout(
-        workout_id: str,
         date: str,
-        provider: str | None = None,
+        description: str | None,
     ) -> dict[str, Any]:
-        """Assign a saved workout template to a calendar date, creating
-        a scheduled occurrence (visible via list_schedule). Date is
-        yyyy-mm-dd.
-
-        provider: optional "coros" or "garmin" safety check. The
-        workout id already identifies its account, so when provider is
-        given it must match that account; scheduling is applied only
-        to that one account.
-        """
+        workout = _workout(name, sport, segments, description=description)
         return await _with_provider(
-            _run(lambda f: f.schedule_workout(workout_id, date, provider=provider)),
+            _run(lambda f: f.create_scheduled_workout(workout, date, provider=provider)),
             provider,
         )
+
+    @mcp.tool()
+    async def create_scheduled_workout(
+        name: str,
+        sport: str,
+        segments: list[dict[str, Any]],
+        date: str,
+        description: str | None = None,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a custom workout directly on a calendar date.
+
+        Segments use the canonical workout shape, e.g.
+        [{"steps": [{"kind": "duration", "duration_seconds": 600,
+        "intensity": "warmup"}, {"kind": "distance", "distance_meters":
+        400, "intensity": "interval"}, {"kind": "lap"}]}]
+        with optional segment "name"/"repeat". Sport: running,
+        cycling, trail_running, swimming, strength, walking, hiking,
+        or other (COROS supports running/cycling/trail_running).
+        Intensity: warmup, interval, recovery, cooldown, rest, active.
+
+        provider: optional "coros" or "garmin". The workout is created
+        only in that one connected account — never in all providers.
+        When omitted, the user's default connected account is used.
+        Returns the scheduled workout id; pass it to
+        get_scheduled_workout / update_scheduled_workout /
+        delete_scheduled_workout.
+        """
+        return await _create_scheduled(provider, name, sport, segments, date, description)
+
+    @mcp.tool()
+    async def coros_create_scheduled_workout(
+        name: str,
+        sport: str,
+        segments: list[dict[str, Any]],
+        date: str,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a custom workout directly on a date in the connected
+        COROS account only. Same segment shape as
+        create_scheduled_workout; COROS supports running, cycling and
+        trail_running. Returns the scheduled workout id."""
+        return await _create_scheduled("coros", name, sport, segments, date, description)
+
+    @mcp.tool()
+    async def garmin_create_scheduled_workout(
+        name: str,
+        sport: str,
+        segments: list[dict[str, Any]],
+        date: str,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a custom workout directly on a date in the connected
+        Garmin account only. Same segment shape as
+        create_scheduled_workout. Returns the scheduled workout id."""
+        return await _create_scheduled("garmin", name, sport, segments, date, description)
 
     @mcp.tool()
     async def list_schedule(
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> dict[str, Any]:
-        """List planned workouts on the schedule within a date range,
-        merged across connected accounts that support schedule reading.
+        """List scheduled workouts (planned workouts on calendar
+        dates) from all connected accounts, merged and sorted by date.
 
-        Schedule entries are workout occurrences assigned to specific
-        calendar dates — distinct from the workout template library
-        (list_workouts) and from recorded activities (list_activities).
-        Dates are yyyy-mm-dd; when omitted, the range defaults to
-        today through the next 14 days. Check
-        capabilities.schedule.list via get_capabilities first.
+        Dates are yyyy-mm-dd; the default range is today through the
+        next 13 days. Each entry has an opaque id, date and title —
+        pass the id to get_scheduled_workout for the full workout, or
+        to update_scheduled_workout / delete_scheduled_workout.
         """
         return await _run(lambda f: f.list_schedule(start_date, end_date))
 
     @mcp.tool()
-    async def delete_workout(
-        workout_id: str,
+    async def get_scheduled_workout(
+        scheduled_workout_id: str,
         provider: str | None = None,
     ) -> dict[str, Any]:
-        """Delete a saved workout template from the library.
+        """Read one scheduled workout in full (name, sport, segments)
+        by the id from list_schedule or a create tool.
 
-        provider: optional "coros" or "garmin" safety check. The
-        workout id already identifies its account, so when provider is
-        given it must match that account; deletion is applied only
-        to that one account.
+        provider: optional "coros" or "garmin" safety check — the id
+        already identifies its account, so when given it must match.
         """
         return await _with_provider(
-            _run(lambda f: f.delete_workout(workout_id, provider=provider)),
+            _run(
+                lambda f: f.get_scheduled_workout(
+                    scheduled_workout_id, provider=provider
+                )
+            ),
             provider,
         )
 
-    # -- dedicated provider-targeted writes -------------------------------------
-    # These are the explicit alternatives to the generic write tools:
-    # the tool name selects exactly one provider account. Reads above
-    # intentionally remain merged across all connected accounts.
-
-    async def _provider_create(
-        provider: str,
+    @mcp.tool()
+    async def update_scheduled_workout(
+        scheduled_workout_id: str,
         name: str,
         sport: str,
         segments: list[dict[str, Any]],
-        date: str | None,
-        description: str | None,
+        description: str | None = None,
+        provider: str | None = None,
     ) -> dict[str, Any]:
+        """Replace a scheduled workout's full content in place. Same
+        segment shape as create_scheduled_workout. The workout stays
+        on its date — to move it, delete it and create it on the new
+        date.
+
+        provider: optional "coros" or "garmin" safety check — the id
+        already identifies its account, so when given it must match.
+        """
         workout = _workout(name, sport, segments, description=description)
         return await _with_provider(
-            _run(lambda f: f.create_workout(workout, date=date, provider=provider)),
-            provider,
-        )
-
-    async def _provider_update(
-        provider: str,
-        workout_id: str,
-        name: str,
-        sport: str,
-        segments: list[dict[str, Any]],
-        description: str | None,
-    ) -> dict[str, Any]:
-        workout = _workout(name, sport, segments, description=description)
-        return await _with_provider(
-            _run(lambda f: f.update_workout(workout_id, workout, provider=provider)),
-            provider,
-        )
-
-    async def _provider_schedule(
-        provider: str, workout_id: str, date: str
-    ) -> dict[str, Any]:
-        return await _with_provider(
-            _run(lambda f: f.schedule_workout(workout_id, date, provider=provider)),
-            provider,
-        )
-
-    async def _provider_delete(provider: str, workout_id: str) -> dict[str, Any]:
-        return await _with_provider(
-            _run(lambda f: f.delete_workout(workout_id, provider=provider)),
+            _run(
+                lambda f: f.update_scheduled_workout(
+                    scheduled_workout_id, workout, provider=provider
+                )
+            ),
             provider,
         )
 
     @mcp.tool()
-    async def coros_create_workout(
-        name: str,
-        sport: str,
-        segments: list[dict[str, Any]],
-        date: str | None = None,
-        description: str | None = None,
+    async def delete_scheduled_workout(
+        scheduled_workout_id: str,
+        provider: str | None = None,
     ) -> dict[str, Any]:
-        """Create a workout template only in the connected COROS account.
+        """Remove a scheduled workout from the schedule.
 
-        Uses the same segment shape as create_workout. COROS workout
-        creation supports running, cycling, and trail_running. When
-        date (yyyy-mm-dd) is given, the workout is created directly as
-        a scheduled occurrence; COROS returns no reusable template id
-        for that path, so the result id may be null and scheduledDate
-        identifies the placement.
+        Garmin: the occurrence is unscheduled. COROS: upstream has no
+        scheduled-delete tool, so the occurrence is hidden in this
+        app's views (remove it in the COROS app to erase it upstream).
+
+        provider: optional "coros" or "garmin" safety check — the id
+        already identifies its account, so when given it must match.
         """
-        return await _provider_create("coros", name, sport, segments, date, description)
-
-    @mcp.tool()
-    async def coros_update_workout(
-        workout_id: str,
-        name: str,
-        sport: str,
-        segments: list[dict[str, Any]],
-        description: str | None = None,
-    ) -> dict[str, Any]:
-        """Replace a COROS workout template. workout_id must be a
-        COROS workout id from list_workouts. Same segment shape as
-        create_workout; already-scheduled occurrences are unchanged."""
-        return await _provider_update(
-            "coros", workout_id, name, sport, segments, description
+        return await _with_provider(
+            _run(
+                lambda f: f.delete_scheduled_workout(
+                    scheduled_workout_id, provider=provider
+                )
+            ),
+            provider,
         )
-
-    @mcp.tool()
-    async def coros_schedule_workout(workout_id: str, date: str) -> dict[str, Any]:
-        """Schedule an existing COROS workout template on yyyy-mm-dd.
-        workout_id must be a COROS workout id from list_workouts."""
-        return await _provider_schedule("coros", workout_id, date)
-
-    @mcp.tool()
-    async def coros_delete_workout(workout_id: str) -> dict[str, Any]:
-        """Delete a COROS workout template from unified workout views.
-
-        COROS does not expose upstream template deletion through this
-        integration, so the server renames/tombstones it locally; use
-        a COROS workout id from list_workouts."""
-        return await _provider_delete("coros", workout_id)
-
-    @mcp.tool()
-    async def garmin_create_workout(
-        name: str,
-        sport: str,
-        segments: list[dict[str, Any]],
-        date: str | None = None,
-        description: str | None = None,
-    ) -> dict[str, Any]:
-        """Create a workout template only in the connected Garmin account.
-
-        Uses the same segment shape as create_workout. When date
-        (yyyy-mm-dd) is given, the new template is also scheduled on
-        that date where Garmin supports it.
-        """
-        return await _provider_create("garmin", name, sport, segments, date, description)
-
-    @mcp.tool()
-    async def garmin_update_workout(
-        workout_id: str,
-        name: str,
-        sport: str,
-        segments: list[dict[str, Any]],
-        description: str | None = None,
-    ) -> dict[str, Any]:
-        """Replace a Garmin workout template. workout_id must be a
-        Garmin workout id from list_workouts. Same segment shape as
-        create_workout; already-scheduled occurrences are unchanged."""
-        return await _provider_update(
-            "garmin", workout_id, name, sport, segments, description
-        )
-
-    @mcp.tool()
-    async def garmin_schedule_workout(workout_id: str, date: str) -> dict[str, Any]:
-        """Schedule an existing Garmin workout template on yyyy-mm-dd.
-        workout_id must be a Garmin workout id from list_workouts."""
-        return await _provider_schedule("garmin", workout_id, date)
-
-    @mcp.tool()
-    async def garmin_delete_workout(workout_id: str) -> dict[str, Any]:
-        """Hard-delete a Garmin workout template. workout_id must be a
-        Garmin workout id from list_workouts."""
-        return await _provider_delete("garmin", workout_id)
 
     return mcp

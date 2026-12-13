@@ -292,6 +292,33 @@ def test_mcp_create_workout_surfaces_validation_errors(monkeypatch):
     assert "Workout ID: 123" in str(result)
 
 
+def test_mcp_scheduled_workout_details_and_update(monkeypatch):
+    captured = {}
+
+    async def fake_call(self, name, arguments=None, token_override=None):
+        captured[name] = arguments or {}
+        return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+    monkeypatch.setattr(CorosMcpClient, "call_tool", fake_call)
+    provider = _mcp_provider()
+
+    asyncio.run(provider.get_scheduled_workout("2026-12-20", "7"))
+    assert captured["queryScheduledWorkoutDetails"] == {
+        "date": "20261220",
+        "idInPlan": "7",
+    }
+
+    asyncio.run(
+        provider.update_scheduled_workout(
+            "2026-12-20", "7", {"courseName": "X", "sections": []}
+        )
+    )
+    update_args = captured["updateScheduledWorkout"]
+    assert update_args["date"] == "20261220"
+    assert update_args["idInPlan"] == "7"
+    assert update_args["course"]["courseName"] == "X"
+
+
 def test_mcp_activity_detail_parsing(monkeypatch):
     _fake_mcp(
         monkeypatch,

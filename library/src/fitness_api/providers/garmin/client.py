@@ -478,6 +478,44 @@ class GarminProvider(FitnessProvider):
     # dicts (the shape get_workout returns); dates accept yyyyMMdd or
     # yyyy-MM-dd and are normalized for the lib's YYYY-MM-DD expectation.
 
+    async def get_schedule(self, start_date: str, end_date: str, **kwargs: Any) -> Any:
+        start_iso = _iso_date(start_date)
+        end_iso = _iso_date(end_date)
+        if self._mock:
+            return {
+                "scheduleList": [
+                    {
+                        "date": start_iso,
+                        "title": "Mock Workout",
+                        "workoutId": "111001",
+                        "scheduledId": "999001",
+                        "sportTypeKey": "running",
+                    }
+                ]
+            }
+        items: list[dict[str, Any]] = []
+        cursor = date.fromisoformat(start_iso).replace(day=1)
+        last = date.fromisoformat(end_iso).replace(day=1)
+        while cursor <= last:
+            data = await self._call("get_scheduled_workouts", cursor.year, cursor.month) or {}
+            for item in data.get("calendarItems") or []:
+                if not isinstance(item, dict) or item.get("itemType") != "workout":
+                    continue
+                day = str(item.get("date") or "")
+                if not (start_iso <= day <= end_iso):
+                    continue
+                items.append(
+                    {
+                        "date": day,
+                        "title": item.get("title") or "",
+                        "workoutId": str(item.get("workoutId") or ""),
+                        "scheduledId": str(item.get("id") or ""),
+                        "sportTypeKey": item.get("sportTypeKey"),
+                    }
+                )
+            cursor = (cursor.replace(day=28) + timedelta(days=4)).replace(day=1)
+        return {"scheduleList": items}
+
     async def list_workouts(
         self, start: int = 0, limit: int = 100, **kwargs: Any
     ) -> Any:
@@ -542,6 +580,15 @@ class GarminProvider(FitnessProvider):
         if self._mock:
             return {"workoutId": wid, "date": _iso_date(date), "mock": True}
         return await self._call("schedule_workout", wid, _iso_date(date))
+
+    async def unschedule_workout(self, scheduled_workout_id: str) -> Any:
+        """Remove one scheduled occurrence (the workout itself remains)."""
+        sid = str(scheduled_workout_id or "").strip()
+        if not sid:
+            raise ProviderApiError("unschedule_workout requires a scheduled workout id.")
+        if self._mock:
+            return {"mock": True}
+        return await self._call("unschedule_workout", sid)
 
     async def delete_workout(self, workout_id: str) -> None:
         wid = _workout_id(workout_id)

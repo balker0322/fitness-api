@@ -43,6 +43,9 @@ class FakeCorosProvider:
         }
         self.deleted_hard = False
         self.scheduled = None
+        self.scheduled_updated = None
+        self.scheduled_detail = None
+        self.created_course = None
         self.updated = None
         self.auth_error = False
 
@@ -53,6 +56,11 @@ class FakeCorosProvider:
         return {"userId": "u1", "email": "a@b.c", "accessToken": "secret"}
 
     async def list_activities(self, page=1, size=20, **kwargs):
+        if self.auth_error:
+            raise ProviderAuthError(
+                "COROS MCP rejected the request (401): set "
+                "COROS_MCP_ACCESS_TOKEN (settings.mcp_access_token)."
+            )
         return {"dataList": [{"labelId": "act1", "sportType": 100, "startTimeLocal": "2026-12-01 07:00:00"}]}
 
     async def list_workouts(self, **kwargs):
@@ -76,8 +84,12 @@ class FakeCorosProvider:
         return {"course": self.workouts[workout_id]}
 
     async def create_workout(self, course, date=None):
+        self.created_course = course
         new_id = f"w{len(self.workouts) + 1}"
         self.workouts[new_id] = course
+        if date:
+            # Real createScheduledWorkout returns an idInPlan, no library id.
+            return {"idInPlan": "777"}
         return {"workoutId": new_id}
 
     async def update_workout(self, workout_id, course):
@@ -87,6 +99,14 @@ class FakeCorosProvider:
 
     async def schedule_workout(self, workout_id, date):
         self.scheduled = (workout_id, date)
+        return {}
+
+    async def get_scheduled_workout(self, date, id_in_plan):
+        return {"course": self.scheduled_detail or self.workouts["w1"]}
+
+    async def update_scheduled_workout(self, date, id_in_plan, course):
+        self.scheduled_updated = (date, id_in_plan, course)
+        self.scheduled_detail = course
         return {}
 
     async def get_schedule(self, start_date, end_date, **kwargs):
@@ -115,6 +135,8 @@ class FakeGarminProvider:
         self.created = None
         self.updated = None
         self.scheduled = None
+        self.unscheduled = None
+        self.detail_course = None
         self.deleted = False
 
     async def startup(self):
@@ -139,6 +161,8 @@ class FakeGarminProvider:
         return [{"workoutId": 11, "workoutName": "Tempo", "sportType": {"sportTypeKey": "running"}}]
 
     async def get_workout(self, workout_id):
+        if self.detail_course is not None:
+            return self.detail_course
         return {
             "workoutName": "Tempo",
             "sportType": {"sportTypeId": 1, "sportTypeKey": "running"},
@@ -160,14 +184,39 @@ class FakeGarminProvider:
 
     async def create_workout(self, course, date=None):
         self.created = (course, date)
+        self.detail_course = course
         return {"workoutId": 42}
 
     async def update_workout(self, workout_id, course):
         self.updated = (workout_id, course)
+        self.detail_course = course
         return {"workoutId": workout_id}
 
     async def schedule_workout(self, workout_id, date):
         self.scheduled = (workout_id, date)
+        return {}
+
+    async def get_schedule(self, start_date, end_date, **kwargs):
+        if start_date == end_date:
+            entry = {
+                "date": start_date,
+                "title": "Garmin Targeted",
+                "workoutId": "42",
+                "scheduledId": "9001",
+                "sportTypeKey": "running",
+            }
+        else:
+            entry = {
+                "date": "2026-12-20",
+                "title": "Hill Tempo",
+                "workoutId": "11",
+                "scheduledId": "9001",
+                "sportTypeKey": "running",
+            }
+        return {"scheduleList": [entry]}
+
+    async def unschedule_workout(self, scheduled_workout_id):
+        self.unscheduled = scheduled_workout_id
         return {}
 
     async def delete_workout(self, workout_id):
@@ -317,17 +366,35 @@ def test_mcp_initialize_and_tools_list(client):
     assert init["result"]["serverInfo"]["name"] == "fitness-api"
     tools = mcp_call(client, token, "tools/list")["result"]["tools"]
     names = {t["name"] for t in tools}
-    assert {"list_workouts", "create_workout", "delete_workout", "get_profile"} <= names
     assert {
-        "coros_create_workout",
-        "coros_update_workout",
-        "coros_schedule_workout",
-        "coros_delete_workout",
-        "garmin_create_workout",
-        "garmin_update_workout",
-        "garmin_schedule_workout",
-        "garmin_delete_workout",
+        "create_scheduled_workout",
+        "coros_create_scheduled_workout",
+        "garmin_create_scheduled_workout",
+        "list_schedule",
+        "get_scheduled_workout",
+        "update_scheduled_workout",
+        "delete_scheduled_workout",
+        "get_profile",
     } <= names
+    # No workout-template library in the MCP toolset anymore.
+    assert names.isdisjoint(
+        {
+            "list_workouts",
+            "get_workout",
+            "create_workout",
+            "update_workout",
+            "schedule_workout",
+            "delete_workout",
+            "coros_create_workout",
+            "coros_update_workout",
+            "coros_schedule_workout",
+            "coros_delete_workout",
+            "garmin_create_workout",
+            "garmin_update_workout",
+            "garmin_schedule_workout",
+            "garmin_delete_workout",
+        }
+    )
 
 
 def test_mcp_bad_token_rejected(client):
@@ -339,72 +406,132 @@ def test_mcp_bad_token_rejected(client):
     assert res.status_code == 401
 
 
-def test_coros_soft_delete_via_mcp(client):
+def test_coros_scheduled_workout_read_update_delete_via_mcp(client):
     register(client)
     connect(client, "coros")
     token = mcp_token(client)
     mcp_initialize(client, token)
     fake = FAKES["coros"]
+    segments = [
+        {"steps": [{"kind": "duration", "duration_seconds": 900, "intensity": "active"}]}
+    ]
 
-    listed = mcp_tool(client, token, "list_workouts")
+    listed = mcp_tool(
+        client, token, "list_schedule",
+        {"start_date": "2026-12-14", "end_date": "2026-12-27"},
+    )
     assert listed["count"] == 1
-    workout_id = listed["workouts"][0]["id"]
-    assert listed["workouts"][0]["name"] == "Easy Run"
-    assert listed["workouts"][0]["sport"] == "running"
+    scheduled_id = listed["schedule"][0]["id"]
+    assert listed["schedule"][0]["title"] == "Tempo Run"
 
-    result = mcp_tool(client, token, "delete_workout", {"workout_id": workout_id})
+    read = mcp_tool(
+        client, token, "get_scheduled_workout",
+        {"scheduled_workout_id": scheduled_id},
+    )
+    assert read["date"] == "2026-12-20"
+    assert read["workout"]["name"] == "Easy Run"
+    assert read["workout"]["sport"] == "running"
+
+    updated = mcp_tool(
+        client, token, "update_scheduled_workout",
+        {
+            "scheduled_workout_id": scheduled_id,
+            "name": "Tempo Updated",
+            "sport": "running",
+            "segments": segments,
+        },
+    )
+    assert updated["date"] == "2026-12-20"
+    assert fake.scheduled_updated is not None
+    assert fake.scheduled_updated[0] == "2026-12-20"
+    assert fake.scheduled_updated[1] == "7"
+    assert fake.scheduled_updated[2]["courseName"] == "Tempo Updated"
+
+    result = mcp_tool(
+        client, token, "delete_scheduled_workout",
+        {"scheduled_workout_id": scheduled_id},
+    )
     assert result["deleted"] is True
     assert fake.deleted_hard is False
-    # Backend renamed the workout with the marker prefix.
-    assert fake.workouts["w1"]["name"].startswith(DELETED_MARKER)
 
-    listed_after = mcp_tool(client, token, "list_workouts")
+    listed_after = mcp_tool(
+        client, token, "list_schedule",
+        {"start_date": "2026-12-14", "end_date": "2026-12-27"},
+    )
     assert listed_after["count"] == 0
 
     body = mcp_call(
         client, token, "tools/call",
-        {"name": "get_workout", "arguments": {"workout_id": workout_id}}, rpc_id=9,
+        {
+            "name": "get_scheduled_workout",
+            "arguments": {"scheduled_workout_id": scheduled_id},
+        },
+        rpc_id=9,
     )
     assert "not found" in str(body).lower()
 
 
-def test_garmin_create_schedule_hard_delete_via_mcp(client):
+def test_garmin_scheduled_workout_crud_via_mcp(client):
     register(client)
     connect(client, "garmin")
     token = mcp_token(client)
     mcp_initialize(client, token)
     fake = FAKES["garmin"]
+    segments = [
+        {"steps": [{"kind": "duration", "duration_seconds": 600, "intensity": "warmup"}]},
+        {
+            "repeat": 5,
+            "steps": [
+                {"kind": "duration", "duration_seconds": 180, "intensity": "interval"},
+                {"kind": "duration", "duration_seconds": 90, "intensity": "recovery"},
+            ],
+        },
+    ]
 
     created = mcp_tool(
-        client, token, "create_workout",
+        client, token, "garmin_create_scheduled_workout",
         {
             "name": "Threshold",
             "sport": "running",
-            "segments": [
-                {"steps": [{"kind": "duration", "duration_seconds": 600, "intensity": "warmup"}]},
-                {
-                    "repeat": 5,
-                    "steps": [
-                        {"kind": "duration", "duration_seconds": 180, "intensity": "interval"},
-                        {"kind": "duration", "duration_seconds": 90, "intensity": "recovery"},
-                    ],
-                },
-            ],
+            "segments": segments,
             "date": "2026-12-20",
         },
     )
     assert created["id"]
+    assert created["provider"] == "garmin"
+    assert created["date"] == "2026-12-20"
     course, date = fake.created
     assert course["workoutName"] == "Threshold"
     assert date == "2026-12-20"
 
-    sched = mcp_tool(client, token, "schedule_workout", {"workout_id": created["id"], "date": "2026-12-21"})
-    assert sched["scheduledDate"] == "2026-12-21"
-    assert fake.scheduled[1] == "2026-12-21"
+    read = mcp_tool(
+        client, token, "get_scheduled_workout",
+        {"scheduled_workout_id": created["id"]},
+    )
+    assert read["date"] == "2026-12-20"
+    assert read["workout"]["name"] == "Threshold"
+    assert read["workout"]["sport"] == "running"
 
-    deleted = mcp_tool(client, token, "delete_workout", {"workout_id": created["id"]})
+    updated = mcp_tool(
+        client, token, "update_scheduled_workout",
+        {
+            "scheduled_workout_id": created["id"],
+            "name": "Threshold Updated",
+            "sport": "running",
+            "segments": segments,
+        },
+    )
+    assert updated["workout"]["name"] == "Threshold Updated"
+    assert fake.updated[0] == "42"
+
+    deleted = mcp_tool(
+        client, token, "delete_scheduled_workout",
+        {"scheduled_workout_id": created["id"]},
+    )
     assert deleted["deleted"] is True
-    assert fake.deleted is True
+    assert fake.unscheduled == "9001"
+    # Unscheduling removes the occurrence, not the underlying workout.
+    assert fake.deleted is False
 
 
 def test_cross_user_mcp_isolation(client):
@@ -412,8 +539,8 @@ def test_cross_user_mcp_isolation(client):
     connect(client, "coros")
     token_a = mcp_token(client)
     mcp_initialize(client, token_a)
-    listed = mcp_tool(client, token_a, "list_workouts")
-    foreign_id = listed["workouts"][0]["id"]
+    listed = mcp_tool(client, token_a, "list_schedule", {})
+    foreign_id = listed["schedule"][0]["id"]
 
     register(client, "b@example.com")
     connect(client, "coros")
@@ -421,7 +548,11 @@ def test_cross_user_mcp_isolation(client):
     mcp_initialize(client, token_b)
     body = mcp_call(
         client, token_b, "tools/call",
-        {"name": "get_workout", "arguments": {"workout_id": foreign_id}}, rpc_id=7,
+        {
+            "name": "get_scheduled_workout",
+            "arguments": {"scheduled_workout_id": foreign_id},
+        },
+        rpc_id=7,
     )
     assert "invalid id" in str(body).lower()
 
@@ -597,7 +728,7 @@ def test_coros_mcp_token_refresh_on_use(client, monkeypatch):
 
     token = mcp_token(client)
     mcp_initialize(client, token)
-    listed = mcp_tool(client, token, "list_workouts")
+    listed = mcp_tool(client, token, "list_activities")
     assert listed["count"] == 1
     assert seen["creds"]["mcp_access_token"] == "mcp-access-2"
 
@@ -672,21 +803,32 @@ def test_mcp_list_schedule_coros(client):
     assert "coros" not in str(out).lower()
 
 
-def test_mcp_list_schedule_unavailable_for_garmin(client):
+def test_mcp_list_and_read_schedule_garmin(client):
     register(client)
     connect(client, "garmin")
     token = mcp_token(client)
     mcp_initialize(client, token)
 
     caps = mcp_tool(client, token, "get_capabilities")
-    assert caps["capabilities"]["schedule"]["list"] is False
+    assert caps["capabilities"]["schedule"]["list"] is True
 
-    body = mcp_call(
-        client, token, "tools/call",
-        {"name": "list_schedule", "arguments": {}}, rpc_id=9,
+    out = mcp_tool(
+        client, token, "list_schedule",
+        {"start_date": "2026-12-14", "end_date": "2026-12-27"},
     )
-    assert "not available" in str(body).lower()
-    assert "garmin" not in str(body).lower()
+    assert out["count"] == 1
+    entry = out["schedule"][0]
+    assert entry["date"] == "2026-12-20"
+    assert entry["title"] == "Hill Tempo"
+    assert entry["sport"] == "running"
+    assert "garmin" not in str(out).lower()
+
+    read = mcp_tool(
+        client, token, "get_scheduled_workout",
+        {"scheduled_workout_id": entry["id"]},
+    )
+    assert read["workout"]["name"] == "Tempo"
+    assert read["workout"]["sport"] == "running"
 
 
 def test_coros_auth_error_is_translated(client):
@@ -696,7 +838,7 @@ def test_coros_auth_error_is_translated(client):
     token = mcp_token(client)
     mcp_initialize(client, token)
     body = mcp_call(
-        client, token, "tools/call", {"name": "list_workouts", "arguments": {}}, rpc_id=9
+        client, token, "tools/call", {"name": "list_activities", "arguments": {}}, rpc_id=9
     )
     text = str(body)
     assert "connect_account" in text
@@ -711,8 +853,9 @@ def test_oauth_only_coros_serves_workouts_and_activities(client, monkeypatch):
 
     token = mcp_token(client)
     mcp_initialize(client, token)
-    listed = mcp_tool(client, token, "list_workouts")
+    listed = mcp_tool(client, token, "list_schedule", {})
     assert listed["count"] == 1
+    assert listed["schedule"][0]["title"] == "Tempo Run"
 
     # Activities/profile route through official MCP tools in the library,
     # so an OAuth-only COROS connection serves them without REST creds.
@@ -750,18 +893,14 @@ def test_mcp_multi_provider_aggregation(client):
     assert activities["activities"][0]["title"] == "Garmin Run"
     assert any(t and "Run" in t for t in titles)
 
-    workouts = mcp_tool(client, token, "list_workouts")
-    assert {w["name"] for w in workouts["workouts"]} == {"Easy Run", "Tempo"}
-
     profiles = mcp_tool(client, token, "get_profile")
     assert profiles["count"] == 2
     assert {p.get("email") for p in profiles["profiles"]} == {"a@b.c", "g@b.c"}
 
-    # Schedule reading is supported by one account; the other is
-    # skipped rather than failing the whole call.
+    # Scheduled workouts merge across both accounts.
     schedule = mcp_tool(client, token, "list_schedule", {})
-    assert schedule["count"] == 1
-    assert schedule["schedule"][0]["title"] == "Tempo Run"
+    assert schedule["count"] == 2
+    assert {s["title"] for s in schedule["schedule"]} == {"Tempo Run", "Hill Tempo"}
 
 
 def test_mcp_provider_targeted_writes_do_not_fan_out(client):
@@ -781,7 +920,7 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
     created_coros = mcp_tool(
         client,
         token,
-        "coros_create_workout",
+        "coros_create_scheduled_workout",
         {
             "name": "COROS Targeted",
             "sport": "running",
@@ -791,84 +930,93 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
         },
     )
     assert created_coros["provider"] == "coros"
-    assert created_coros["scheduledDate"] == "2026-12-21"
-    assert len(coros.workouts) == 2
+    assert created_coros["id"]
+    assert created_coros["date"] == "2026-12-21"
+    assert coros.created_course["courseName"] == "COROS Targeted"
     assert garmin.created is None
+    coros_workouts_after_create = len(coros.workouts)
 
     created_garmin = mcp_tool(
         client,
         token,
-        "create_workout",
+        "create_scheduled_workout",
         {
             "name": "Garmin Targeted",
             "sport": "running",
             "segments": segments,
+            "date": "2026-12-21",
             "provider": "GARMIN",
         },
     )
     assert created_garmin["provider"] == "garmin"
+    assert created_garmin["id"]
+    assert created_garmin["date"] == "2026-12-21"
     assert garmin.created is not None
     assert garmin.created[0]["workoutName"] == "Garmin Targeted"
-    assert len(coros.workouts) == 2
+    assert garmin.created[1] == "2026-12-21"
+    assert len(coros.workouts) == coros_workouts_after_create
 
     garmin_created_before = garmin.created
     default_created = mcp_tool(
         client,
         token,
-        "create_workout",
-        {"name": "Default Targeted", "sport": "running", "segments": segments},
+        "create_scheduled_workout",
+        {
+            "name": "Default Targeted",
+            "sport": "running",
+            "segments": segments,
+            "date": "2026-12-21",
+        },
     )
     assert "provider" not in default_created
-    assert len(coros.workouts) == 3  # first connection remains the default
+    assert default_created["id"]
+    # First connection remains the default: only COROS was written.
+    assert coros.created_course["courseName"] == "Default Targeted"
     assert garmin.created is garmin_created_before
 
-    listed = mcp_tool(client, token, "list_workouts")
-    ids_by_name = {w["name"]: w["id"] for w in listed["workouts"]}
-    garmin_id = ids_by_name["Tempo"]
-    coros_id = ids_by_name["Easy Run"]
+    listed = mcp_tool(client, token, "list_schedule", {})
+    ids_by_title = {s["title"]: s["id"] for s in listed["schedule"]}
+    garmin_id = ids_by_title["Hill Tempo"]
+    coros_id = ids_by_title["Tempo Run"]
 
-    scheduled_garmin = mcp_tool(
-        client,
-        token,
-        "garmin_schedule_workout",
-        {"workout_id": garmin_id, "date": "2026-12-22"},
+    # Reading a scheduled workout merges reads across accounts by id.
+    read_garmin = mcp_tool(
+        client, token, "get_scheduled_workout",
+        {"scheduled_workout_id": garmin_id},
     )
-    assert scheduled_garmin["provider"] == "garmin"
-    assert garmin.scheduled == ("11", "2026-12-22")
-    assert coros.scheduled is None
-
-    scheduled_coros = mcp_tool(
-        client,
-        token,
-        "schedule_workout",
-        {"workout_id": coros_id, "date": "2026-12-23", "provider": "coros"},
-    )
-    assert scheduled_coros["provider"] == "coros"
-    assert coros.scheduled == ("w1", "20261223")
+    assert read_garmin["workout"]["sport"] == "running"
 
     mismatch = mcp_call(
         client,
         token,
         "tools/call",
         {
-            "name": "coros_schedule_workout",
-            "arguments": {"workout_id": garmin_id, "date": "2026-12-24"},
+            "name": "update_scheduled_workout",
+            "arguments": {
+                "scheduled_workout_id": garmin_id,
+                "name": "Wrong Account",
+                "sport": "running",
+                "segments": segments,
+                "provider": "coros",
+            },
         },
     )
     assert mismatch["result"]["isError"] is True
     assert "different connected account" in str(mismatch)
-    assert coros.scheduled == ("w1", "20261223")
+    assert coros.scheduled_updated is None
+    assert garmin.updated is None
 
     invalid = mcp_call(
         client,
         token,
         "tools/call",
         {
-            "name": "create_workout",
+            "name": "create_scheduled_workout",
             "arguments": {
                 "name": "Nowhere",
                 "sport": "running",
                 "segments": segments,
+                "date": "2026-12-21",
                 "provider": "strava",
             },
         },
@@ -879,12 +1027,13 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
     updated_garmin = mcp_tool(
         client,
         token,
-        "garmin_update_workout",
+        "update_scheduled_workout",
         {
-            "workout_id": garmin_id,
+            "scheduled_workout_id": garmin_id,
             "name": "Tempo Updated",
             "sport": "running",
             "segments": segments,
+            "provider": "garmin",
         },
     )
     assert updated_garmin["provider"] == "garmin"
@@ -893,9 +1042,9 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
     updated_coros = mcp_tool(
         client,
         token,
-        "update_workout",
+        "update_scheduled_workout",
         {
-            "workout_id": coros_id,
+            "scheduled_workout_id": coros_id,
             "name": "Easy Run Updated",
             "sport": "running",
             "segments": segments,
@@ -903,22 +1052,27 @@ def test_mcp_provider_targeted_writes_do_not_fan_out(client):
         },
     )
     assert updated_coros["provider"] == "coros"
-    assert coros.updated[0] == "w1"
+    assert coros.scheduled_updated[0] == "2026-12-20"
+    assert coros.scheduled_updated[1] == "7"
 
     deleted_garmin = mcp_tool(
-        client, token, "garmin_delete_workout", {"workout_id": garmin_id}
+        client, token, "delete_scheduled_workout",
+        {"scheduled_workout_id": garmin_id, "provider": "garmin"},
     )
     assert deleted_garmin["provider"] == "garmin"
-    assert garmin.deleted is True
+    assert deleted_garmin["deleted"] is True
+    assert garmin.unscheduled == "9001"
+    assert garmin.deleted is False
 
     deleted_coros = mcp_tool(
-        client, token, "coros_delete_workout", {"workout_id": coros_id}
+        client, token, "delete_scheduled_workout",
+        {"scheduled_workout_id": coros_id, "provider": "coros"},
     )
     assert deleted_coros["provider"] == "coros"
     assert deleted_coros["deleted"] is True
     assert coros.deleted_hard is False
-    remaining = mcp_tool(client, token, "list_workouts")
-    assert "Easy Run Updated" not in {w["name"] for w in remaining["workouts"]}
+    remaining = mcp_tool(client, token, "list_schedule", {})
+    assert {s["title"] for s in remaining["schedule"]} == set()
 
 
 def test_mcp_dedicated_garmin_write_requires_garmin_connection(client):
@@ -933,13 +1087,14 @@ def test_mcp_dedicated_garmin_write_requires_garmin_connection(client):
         token,
         "tools/call",
         {
-            "name": "garmin_create_workout",
+            "name": "garmin_create_scheduled_workout",
             "arguments": {
                 "name": "Not Connected",
                 "sport": "running",
                 "segments": [
                     {"steps": [{"kind": "duration", "duration_seconds": 300}]}
                 ],
+                "date": "2026-12-21",
             },
         },
     )
@@ -970,7 +1125,7 @@ def test_data_endpoints_aggregate_accounts(client):
 
     schedule = client.get("/api/data/schedule").json()
     assert schedule["available"] is True
-    assert schedule["count"] == 1
+    assert schedule["count"] == 2
 
 
 def test_garmin_activity_summary_uses_activity_name_and_type(client, monkeypatch):
@@ -1000,7 +1155,6 @@ def test_garmin_activity_summary_uses_activity_name_and_type(client, monkeypatch
 
 def test_data_schedule_unavailable_without_capable_account(client):
     register(client)
-    connect(client, "garmin")
     out = client.get("/api/data/schedule").json()
     assert out == {"schedule": [], "count": 0, "available": False}
 

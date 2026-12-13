@@ -955,6 +955,41 @@ class CorosProvider(FitnessProvider):
             )
         )
 
+    async def get_scheduled_workout(self, date: str, id_in_plan: str) -> Any:
+        """Fetch one standalone scheduled workout by date + idInPlan."""
+        if self._mock:
+            return {
+                "course": {
+                    "courseName": "Mock Scheduled Workout",
+                    "courseDescription": "Mock scheduled workout",
+                    "sportType": 1,
+                    "sections": [
+                        {"sectionType": 1, "targetType": 1, "targetValue": 600}
+                    ],
+                },
+                "mock": True,
+            }
+        return await self._call_workout_tool(
+            "queryScheduledWorkoutDetails",
+            {"date": _yyyymmdd(date), "idInPlan": str(id_in_plan)},
+        )
+
+    async def update_scheduled_workout(
+        self, date: str, id_in_plan: str, course: dict[str, Any]
+    ) -> Any:
+        """Replace one standalone scheduled workout (same date only)."""
+        _require_course(course)
+        return _raise_for_mcp_write_error(
+            await self._call_workout_tool(
+                "updateScheduledWorkout",
+                {
+                    "date": _yyyymmdd(date),
+                    "idInPlan": str(id_in_plan),
+                    "course": course,
+                },
+            )
+        )
+
     async def delete_workout(self, workout_id: str) -> None:
         raise ProviderNotSupportedError(
             "COROS does not allow deleting workouts via MCP — delete it in the COROS app.",

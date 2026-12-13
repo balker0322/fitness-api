@@ -84,19 +84,28 @@ signed per user. Tools:
 | `connect_account` | start browser authorization when required |
 | `get_profile` | one profile per connected account |
 | `list_activities` / `get_activity` | **activities**, merged across accounts |
-| `list_workouts` / `get_workout` / `create_workout` / `update_workout` / `delete_workout` | **workout** templates |
-| `schedule_workout` / `list_schedule` | **schedule** occurrences |
-| `coros_create_workout` / `coros_update_workout` / `coros_schedule_workout` / `coros_delete_workout` | COROS-targeted workout writes |
-| `garmin_create_workout` / `garmin_update_workout` / `garmin_schedule_workout` / `garmin_delete_workout` | Garmin-targeted workout writes |
+| `list_schedule` / `get_scheduled_workout` | **scheduled workouts**, merged across accounts |
+| `create_scheduled_workout` | create a custom workout directly on a date |
+| `update_scheduled_workout` / `delete_scheduled_workout` | modify / remove a scheduled workout |
+| `coros_create_scheduled_workout` / `garmin_create_scheduled_workout` | provider-targeted creates |
 
-Reads (`list_*`, `get_profile`) aggregate **all** connected accounts.
-Writes never fan out to every account. The generic write tools accept
-an optional `provider` (`"coros"` or `"garmin"`); for example,
-`create_workout(..., provider="garmin")` writes only to Garmin, and
-`coros_schedule_workout(...)` schedules only in COROS. Omitting
-`provider` on `create_workout` uses your **default account** (Accounts
-page). For update/schedule/delete, the workout id already identifies
-its account, and an explicit `provider` acts as a mismatch check.
+Workouts in MCP are scheduled workouts — planned occurrences on
+calendar dates. There is no workout-template library: create with
+`create_scheduled_workout(name, sport, segments, date, ...)`, read
+with `list_schedule` + `get_scheduled_workout`, and modify in place
+with `update_scheduled_workout` (the date does not move).
+
+Reads aggregate **all** connected accounts. Writes never fan out to
+every account. `create_scheduled_workout` accepts an optional
+`provider` (`"coros"` or `"garmin"`); for example,
+`create_scheduled_workout(..., provider="garmin")` writes only to
+Garmin, and `coros_create_scheduled_workout(...)` schedules only in
+COROS. Omitting `provider` uses your **default account** (Accounts
+page). For read/update/delete of a scheduled workout, the id already
+identifies its account, and an explicit `provider` acts as a mismatch
+check. Deleting a scheduled workout unschedules it on Garmin; COROS
+has no upstream scheduled-delete tool, so the occurrence is hidden in
+this app's views (remove it in the COROS app to erase it upstream).
 
 ## Repository layout
 

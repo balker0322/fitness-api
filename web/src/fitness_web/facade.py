@@ -153,6 +153,18 @@ def _find_id(obj: Any, keys: tuple[str, ...] = ("workoutId", "id", "labelId", "a
     return None
 
 
+def _find_id_in_plan(obj: Any) -> str | None:
+    found = _find_id(obj, keys=("idInPlan",))
+    if found:
+        return found
+    for node in _walk(obj):
+        if isinstance(node, str):
+            match = re.search(r"idInPlan\"?\s*[:=]\s*\"?(\d+)", node)
+            if match:
+                return match.group(1)
+    return None
+
+
 def _find_name_field(course: dict[str, Any]) -> tuple[str, Any] | None:
     for key in ("name", "workoutName", "courseName", "title"):
         if isinstance(course.get(key), str):
@@ -363,6 +375,21 @@ class FitnessFacade:
         ).delete()
         self.session.commit()
 
+    def _add_tombstone(
+        self, provider_name: str, native_id: str, original_name: str | None = None
+    ) -> None:
+        if native_id in self._tombstone_ids(provider_name):
+            return
+        self.session.add(
+            WorkoutTombstone(
+                user_id=self.user.id,
+                provider=provider_name,
+                workout_id=native_id,
+                original_name=original_name,
+            )
+        )
+        self.session.commit()
+
     def _is_deleted(self, provider_name: str, native_id: str, name: str | None) -> bool:
         if provider_name != "coros":
             return False
@@ -432,7 +459,7 @@ class FitnessFacade:
                 "assignToSchedule": supported,
                 "delete": supported,
             },
-            "schedule": {"list": any(n == "coros" for n in provider_names)},
+            "schedule": {"list": any(n in ("coros", "garmin") for n in provider_names)},
             "browserAuthorization": any(n == "coros" for n in provider_names),
         }
 
@@ -579,8 +606,7 @@ class FitnessFacade:
         if selected is not None and selected != provider_name:
             raise FacadeError(
                 "That workout belongs to a different connected account than the "
-                "selected provider. Use list_workouts and pass an id for the "
-                "selected provider."
+                "selected provider. Use an id belonging to the selected provider."
             )
         return provider_name, native_id, sport
 
@@ -731,6 +757,7 @@ class FitnessFacade:
                 errors.append(exc)
                 continue
             items = _find_items(result, ("scheduleList", "schedules", "list", "items"))
+            hidden = self._tombstone_ids(provider_name)
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -743,23 +770,222 @@ class FitnessFacade:
                         else hd
                     )
                 title = _first_str(item, ("workoutName", "name", "title"))
-                native = (
-                    _first_str(item, ("idInPlan", "workoutId", "id"))
-                    or title
-                    or day
-                    or ""
-                )
-                scheduled.append(
-                    {
-                        "id": self._opaque(provider_name, f"schedule:{day}:{native}"),
-                        "date": day,
-                        "title": title,
-                    }
-                )
+                entry: dict[str, Any] = {"date": day, "title": title}
+                if provider_name == "garmin":
+                    scheduled_id = (
+                        _first_str(item, ("scheduledId", "scheduledWorkoutId", "id")) or ""
+                    )
+                    workout_id = _first_str(item, ("workoutId", "id")) or ""
+                    native = f"schedule:{day}:{scheduled_id}:{workout_id}"
+                    sport_key = (
+                        item.get("sportTypeKey")
+                        if isinstance(item.get("sportTypeKey"), str)
+                        else None
+                    )
+                    if sport_key:
+                        entry["sport"] = canonical_sport_from_garmin_key(sport_key)
+                else:
+                    in_plan = _first_str(item, ("idInPlan",)) or ""
+                    native = f"schedule:{day}:{in_plan or title or day}"
+                if native in hidden:
+                    continue
+                entry = {"id": self._opaque(provider_name, native), **entry}
+                scheduled.append(entry)
         if not scheduled and errors and len(errors) == len(capable):
             raise errors[0]
         scheduled.sort(key=lambda s: s.get("date") or "")
         return {"schedule": scheduled, "count": len(scheduled)}
+
+    # -- scheduled workouts (the MCP-facing workout model) --------------------
+    # A scheduled workout is a planned occurrence on one date. COROS
+    # addresses it by date + idInPlan; Garmin by its calendar entry
+    # (scheduled id + underlying workout id). Ids returned by
+    # list_schedule encode whichever reference the provider needs.
+
+    def _parse_scheduled_native(
+        self, provider_name: str, native_id: str
+    ) -> dict[str, Any]:
+        if provider_name == "coros":
+            parts = native_id.split(":", 2)
+            if len(parts) == 3 and parts[0] == "schedule":
+                return {"date": parts[1], "id_in_plan": parts[2]}
+            return {"date": None, "id_in_plan": native_id}
+        parts = native_id.split(":")
+        if len(parts) >= 4 and parts[0] == "schedule":
+            return {
+                "date": parts[1],
+                "scheduled_id": parts[2],
+                "workout_id": ":".join(parts[3:]),
+            }
+        # Legacy fallback: a bare Garmin workout id from create_scheduled_workout
+        # when its calendar entry could not be located immediately.
+        return {"date": None, "scheduled_id": "", "workout_id": native_id}
+
+    async def _resolve_scheduled(
+        self, opaque_id: str, provider: str | None = None
+    ) -> tuple[str, str, dict[str, Any]]:
+        provider_name, native_id, _sport = await self._resolve_workout_pair(
+            opaque_id, provider
+        )
+        return provider_name, native_id, self._parse_scheduled_native(
+            provider_name, native_id
+        )
+
+    async def _garmin_scheduled_id(
+        self, provider_name: str, day: str | None, workout_id: str
+    ) -> str:
+        if not day or not workout_id:
+            return ""
+        result = await self._execute(
+            provider_name, lambda p: p.get_schedule(day, day)
+        )
+        for item in _find_items(result, ("scheduleList", "schedules", "list", "items")):
+            if not isinstance(item, dict):
+                continue
+            if (_first_str(item, ("date",)) or "") != day:
+                continue
+            if (_first_str(item, ("workoutId", "id")) or "") != str(workout_id):
+                continue
+            return (
+                _first_str(item, ("scheduledId", "scheduledWorkoutId", "id")) or ""
+            )
+        return ""
+
+    async def create_scheduled_workout(
+        self,
+        workout: WorkoutInput,
+        date: str,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a custom workout directly on a calendar date."""
+        provider_name = self._selected_write_provider(provider)
+        try:
+            native = translate_create(provider_name, workout)
+        except ValueError as exc:
+            raise FacadeError(str(exc)) from exc
+        native_date = date.replace("-", "") if provider_name == "coros" else date
+        result = await self._execute(
+            provider_name, lambda p: p.create_workout(native, date=native_date)
+        )
+        scheduled_id: str | None = None
+        if provider_name == "coros":
+            id_in_plan = _find_id_in_plan(result)
+            if id_in_plan:
+                scheduled_id = self._opaque(
+                    provider_name, f"schedule:{date}:{id_in_plan}"
+                )
+        else:
+            workout_id = _find_id(result)
+            if workout_id:
+                calendar_id = await self._garmin_scheduled_id(
+                    provider_name, date, workout_id
+                )
+                scheduled_id = self._opaque(
+                    provider_name,
+                    f"schedule:{date}:{calendar_id}:{workout_id}"
+                    if calendar_id
+                    else workout_id,
+                )
+        return {
+            "id": scheduled_id,
+            "date": date,
+            "scheduledDate": date,
+            "workout": workout.model_dump(),
+        }
+
+    async def get_scheduled_workout(
+        self, opaque_id: str, provider: str | None = None
+    ) -> dict[str, Any]:
+        provider_name, native_id, refs = await self._resolve_scheduled(opaque_id, provider)
+        if native_id in self._tombstone_ids(provider_name):
+            raise FacadeNotFound("Scheduled workout not found.")
+        if provider_name == "coros":
+            id_in_plan = str(refs.get("id_in_plan") or "")
+            if not id_in_plan.isdigit():
+                raise FacadeNotFound("Scheduled workout not found.")
+            result = await self._execute(
+                provider_name,
+                lambda p: p.get_scheduled_workout(refs["date"], id_in_plan),
+            )
+            course = _find_course(result) or {}
+            canonical = coros_to_canonical(course)
+            if str(canonical.get("name") or "").startswith(DELETED_MARKER):
+                raise FacadeNotFound("Scheduled workout not found.")
+        else:
+            workout_id = str(refs.get("workout_id") or "")
+            if not workout_id:
+                raise FacadeNotFound("Scheduled workout not found.")
+            result = await self._execute(
+                provider_name, lambda p: p.get_workout(workout_id)
+            )
+            canonical = garmin_to_canonical(result if isinstance(result, dict) else {})
+        return {"id": opaque_id, "date": refs.get("date"), "workout": canonical}
+
+    async def update_scheduled_workout(
+        self,
+        opaque_id: str,
+        workout: WorkoutInput,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        """Replace a scheduled workout's content (its date does not move)."""
+        provider_name, native_id, refs = await self._resolve_scheduled(opaque_id, provider)
+        if native_id in self._tombstone_ids(provider_name):
+            raise FacadeNotFound("Scheduled workout not found.")
+        try:
+            native = translate_create(provider_name, workout)
+        except ValueError as exc:
+            raise FacadeError(str(exc)) from exc
+        if provider_name == "coros":
+            id_in_plan = str(refs.get("id_in_plan") or "")
+            if not id_in_plan.isdigit():
+                raise FacadeNotFound("Scheduled workout not found.")
+            await self._execute(
+                provider_name,
+                lambda p: p.update_scheduled_workout(
+                    refs["date"], id_in_plan, native
+                ),
+            )
+        else:
+            workout_id = str(refs.get("workout_id") or "")
+            if not workout_id:
+                raise FacadeNotFound("Scheduled workout not found.")
+            await self._execute(
+                provider_name, lambda p: p.update_workout(workout_id, native)
+            )
+        return {
+            "id": opaque_id,
+            "date": refs.get("date"),
+            "workout": workout.model_dump(),
+        }
+
+    async def delete_scheduled_workout(
+        self, opaque_id: str, provider: str | None = None
+    ) -> dict[str, Any]:
+        provider_name, native_id, refs = await self._resolve_scheduled(opaque_id, provider)
+        if native_id in self._tombstone_ids(provider_name):
+            return {"id": opaque_id, "date": refs.get("date"), "deleted": True}
+        if provider_name == "coros":
+            # COROS has no scheduled-delete upstream tool: hide the
+            # occurrence in unified views (removal in the COROS app).
+            self._add_tombstone(provider_name, native_id)
+            return {"id": opaque_id, "date": refs.get("date"), "deleted": True}
+        scheduled_id = str(refs.get("scheduled_id") or "")
+        if not scheduled_id:
+            scheduled_id = await self._garmin_scheduled_id(
+                provider_name,
+                refs.get("date"),
+                str(refs.get("workout_id") or ""),
+            )
+        if not scheduled_id:
+            raise FacadeError(
+                "Could not locate this scheduled workout on the Garmin calendar."
+            )
+        await self._execute(
+            provider_name, lambda p: p.unschedule_workout(scheduled_id)
+        )
+        if native_id.startswith("schedule:"):
+            self._add_tombstone(provider_name, native_id)
+        return {"id": opaque_id, "date": refs.get("date"), "deleted": True}
 
     async def delete_workout(
         self,
