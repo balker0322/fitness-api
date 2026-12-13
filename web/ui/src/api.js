@@ -46,6 +46,8 @@ export const api = {
     req('/api/connections/coros/oauth/start', { method: 'POST', ...json({ region }) }),
   connectGarmin: (email, password) =>
     req('/api/connections/garmin', { method: 'POST', ...json({ email, password }) }),
+  connectCoros: (email, password) =>
+    req('/api/connections/coros', { method: 'POST', ...json({ email, password }) }),
   disconnect: (provider) => req(`/api/connections/${provider}`, { method: 'DELETE' }),
 };
 

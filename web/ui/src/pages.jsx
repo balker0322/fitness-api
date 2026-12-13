@@ -389,6 +389,7 @@ export function SchedulePage() {
 
 export function AccountsPage({ me, reloadMe }) {
   const [garmin, setGarmin] = useState({ email: '', password: '' });
+  const [coros, setCoros] = useState({ email: '', password: '' });
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const byProvider = Object.fromEntries(me.connections.map((c) => [c.provider, c]));
@@ -416,6 +417,27 @@ export function AccountsPage({ me, reloadMe }) {
     }
   }
 
+  const corosPasswordForm = (submitLabel) => (
+    <form onSubmit={(e) => { e.preventDefault(); act(() => api.connectCoros(coros.email, coros.password)); }}>
+      <div className="stack" style={{ gap: 12 }}>
+        <div className="field">
+          <label htmlFor="cemail">COROS email</label>
+          <input id="cemail" type="email" autoComplete="username" required value={coros.email} onChange={(e) => setCoros({ ...coros, email: e.target.value })} />
+        </div>
+        <div className="field">
+          <label htmlFor="cpass">COROS password</label>
+          <input id="cpass" type="password" autoComplete="current-password" required value={coros.password} onChange={(e) => setCoros({ ...coros, password: e.target.value })} />
+        </div>
+        <div>
+          <button className="btn primary" type="submit" disabled={busy}>{submitLabel}</button>
+        </div>
+        <p className="muted small" style={{ margin: 0 }}>
+          Credentials are encrypted at rest and used to sign in to COROS Training Hub (REST), which also enables strength workouts that the official MCP cannot express. Browser authorization below remains available for MCP features.
+        </p>
+      </div>
+    </form>
+  );
+
   return (
     <div className="stack">
       <PageHead title="Accounts" sub="Connect one account per provider. Activities, workouts and your schedule are merged across all of them." />
@@ -438,18 +460,23 @@ export function AccountsPage({ me, reloadMe }) {
                 Browser authorization: {byProvider.coros.mcpAuthorized ? 'active' : 'not active'}
                 {byProvider.coros.mcpExpiresAt ? ` · expires ${String(byProvider.coros.mcpExpiresAt).slice(0, 10)}` : ''}
               </div>
+              <div className="small">
+                Email/password sign-in: {byProvider.coros.restAuthorized ? 'saved' : 'not set'}
+              </div>
               <div className="row-actions">
                 <button className="btn sm" onClick={corosAuthorize}>Re-authorize</button>
                 <button className="btn sm danger" disabled={busy} onClick={() => act(() => api.disconnect('coros'))}>Disconnect</button>
               </div>
+              {corosPasswordForm('Update email/password')}
             </div>
           ) : (
-            <div className="stack" style={{ gap: 10, marginTop: 14 }}>
+            <div className="stack" style={{ gap: 14, marginTop: 14 }}>
+              {corosPasswordForm('Connect COROS')}
               <p className="muted small" style={{ margin: 0 }}>
-                Sign in with COROS in your browser and allow access. No password is stored.
+                Or sign in with COROS in your browser and allow access. No password is stored.
               </p>
               <div>
-                <button className="btn primary" onClick={corosAuthorize}>Authorize with COROS</button>
+                <button className="btn" onClick={corosAuthorize}>Authorize with COROS</button>
               </div>
             </div>
           )}
