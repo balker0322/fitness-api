@@ -199,33 +199,13 @@ def _garmin_sport_type(sport: str) -> dict[str, Any]:
     return {"sportTypeId": int(sport_id), "sportTypeKey": key}
 
 
-def _garmin_exercise(movement: str) -> tuple[str, str]:
-    """Map a free-text movement to a Garmin (category, exerciseName)."""
-    from garminconnect.exercises import EXERCISES
-
-    def squash(text: str) -> str:
-        return "".join(ch for ch in text.lower() if ch.isalnum())
-
-    key = squash(movement or "")
-    if key:
-        for entry in EXERCISES:
-            for cand in (entry.get("display_name"), entry.get("name")):
-                if cand and squash(cand) == key:
-                    return entry["category"], entry["exercise"]
-        partial = []
-        for e in EXERCISES:
-            disp = squash(e.get("display_name") or "")
-            if not disp:
-                continue
-            if key in disp or disp in key:
-                short, long_ = sorted((key, disp), key=len)
-                if len(short) >= 4:
-                    partial.append((len(short) / len(long_), e))
-        if partial:
-            partial.sort(key=lambda t: (-t[0], len(t[1].get("display_name") or "")))
-            best = partial[0][1]
-            return best["category"], best["exercise"]
-    return "UNKNOWN", ""
+def _strength_label(step: StepInput) -> str:
+    """Guide text for a strength step: the movement comment, with the
+    rep target appended when the text does not already mention reps."""
+    movement = (step.movement or "").strip()
+    if step.kind == "reps" and step.reps and "rep" not in movement.lower():
+        return f"{movement} x {step.reps}" if movement else f"x {step.reps}"
+    return movement
 
 
 def _garmin_step(step: StepInput, order: int, *, strength: bool = False):
@@ -235,35 +215,45 @@ def _garmin_step(step: StepInput, order: int, *, strength: bool = False):
         create_distance_interval_step,
         create_interval_step,
         create_recovery_step,
-        create_strength_exercise_step,
         create_strength_rest_step,
         create_strength_timed_step,
         create_warmup_step,
     )
 
     if strength:
+        # Movements are plain guide comments, not provider-tagged
+        # exercises: timed steps carry a duration, rep-based steps
+        # are manual end-steps (lap button advances when done), and
+        # the movement/rep target travels as the step description.
         intensity = (step.intensity or "").lower()
         if step.kind == "duration" and intensity in ("recovery", "rest"):
             return create_strength_rest_step(
                 float(step.duration_seconds or 0), order
             )
         if step.kind == "reps":
-            category, exercise = _garmin_exercise(step.movement or "")
-            return create_strength_exercise_step(
-                category,
-                order,
-                int(step.reps or 0),
-                exercise_name=exercise,
-                description=step.movement,
+            return ExecutableStep(
+                stepOrder=order,
+                stepType={"stepTypeId": 3, "stepTypeKey": "interval", "displayOrder": 3},
+                endCondition={
+                    "conditionTypeId": 2,
+                    "conditionTypeKey": "lap.button",
+                    "displayOrder": 2,
+                },
+                endConditionValue=None,
+                targetType={
+                    "workoutTargetTypeId": 1,
+                    "workoutTargetTypeKey": "no.target",
+                    "displayOrder": 1,
+                },
+                description=_strength_label(step) or None,
             )
         if step.kind == "duration":
-            category, exercise = _garmin_exercise(step.movement or "")
             return create_strength_timed_step(
-                category,
+                "UNKNOWN",
                 order,
                 float(step.duration_seconds or 0),
-                exercise_name=exercise,
-                description=step.movement,
+                exercise_name="",
+                description=_strength_label(step) or None,
             )
         # distance/lap/open inside strength fall through to generic steps.
 
@@ -387,6 +377,15 @@ def canonical_to_coros(w: WorkoutInput) -> dict[str, Any]:
     MCP sections are single-target blocks ({sectionType, targetType,
     targetValue}) with no repeat support server-side, so each canonical
     step becomes a section and segment repeats are expanded."""
+    if w.sport == "strength":
+        # Probed live: COROS MCP itself reports sport type 4
+        # (Strength) "cannot be expressed by MCP (only running,
+        # cycling and trail running)" and returns no sections.
+        raise ValueError(
+            "COROS cannot create strength workouts via MCP (sport "
+            "type 4 is not expressible in the COROS course schema). "
+            "Create strength workouts on Garmin instead."
+        )
     if w.sport not in COROS_SPORT_CODES or COROS_SPORT_CODES[w.sport] not in (1, 2, 5):
         raise ValueError(
             f"Sport '{w.sport}' cannot be created as a workout here. "
@@ -464,7 +463,11 @@ def garmin_to_canonical(native: dict[str, Any]) -> dict[str, Any]:
                 out.update(kind="reps", reps=int(float(value)))
             except (TypeError, ValueError):
                 out.update(kind="reps", reps=value)
-        elif "lap" in end_key:
+        elif "lap" in end_key or (
+            sport_key == "strength_training" and value is None and step.get("description")
+        ):
+            # Server normalizes manual strength steps to time/None;
+            # a descriptive valueless strength step is a manual end-step.
             out.update(kind="lap")
         elif value is not None:
             out.update(kind="duration", duration_seconds=value)
@@ -475,7 +478,12 @@ def garmin_to_canonical(native: dict[str, Any]) -> dict[str, Any]:
             if not movement:
                 raw = step.get("exerciseName") or step.get("category") or ""
                 movement = str(raw).replace("_", " ").title()
-            out["movement"] = movement
+            if movement and str(movement).upper() != "UNKNOWN":
+                out["movement"] = movement
+        elif sport_key == "strength_training" and step.get("description"):
+            # Simplified strength steps carry the movement guide as
+            # the step description (no provider exercise tagging).
+            out["movement"] = step["description"]
         target = step.get("targetType") or {}
         if isinstance(target, dict) and target.get("workoutTargetTypeKey") == "pace.zone":
             v1, v2 = step.get("targetValueOne"), step.get("targetValueTwo")

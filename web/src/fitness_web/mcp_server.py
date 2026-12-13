@@ -199,17 +199,23 @@ def build_mcp_server() -> FastMCP:
         Garmin and COROS. There are no heart-rate/cadence/power
         targets.
 
-        Strength workouts (sport "strength", Garmin): steps are
-        exercises by reps ({"kind": "reps", "reps": 12, "movement":
-        "Squat"}) or time ({"kind": "duration", "duration_seconds":
-        45, "movement": "Plank"}); every exercise step must name its
-        movement. Use segment "repeat" for sets and duration steps
-        with intensity "rest"/"recovery" between exercises.
-        Example circuit: {"repeat": 3, "steps": [{"kind": "reps",
-        "reps": 12, "movement": "Squat"}, {"kind": "reps", "reps": 10,
-        "movement": "Push Up"}, {"kind": "duration",
-        "duration_seconds": 60, "intensity": "rest"}]}. COROS
-        strength creation is not yet supported.
+        Strength workouts (sport "strength"): movements are plain
+        guide comments, not provider-tagged exercises. Timed steps:
+        {"kind": "duration", "duration_seconds": 45, "movement":
+        "Plank"}. Rep-based steps: {"kind": "reps", "reps": 12,
+        "movement": "Squat"} — these become manual end-steps (the
+        athlete presses the lap button when the reps are done), and
+        the movement text may itself carry the target range, e.g.
+        "movement": "Squat 8-12 reps". Every exercise step must
+        name its movement. Use segment "repeat" for sets and
+        duration steps with intensity "rest"/"recovery" between
+        exercises. Example circuit: {"repeat": 3, "steps":
+        [{"kind": "reps", "reps": 12, "movement": "Squat"},
+        {"kind": "reps", "reps": 10, "movement": "Push Up"},
+        {"kind": "duration", "duration_seconds": 60, "intensity":
+        "rest"}]}. COROS cannot create strength workouts via MCP
+        (sport type 4 is not expressible in its course schema) —
+        use Garmin for strength.
         Sport: running,
         cycling, trail_running, swimming, strength, walking, hiking,
         or other (COROS supports running/cycling/trail_running).

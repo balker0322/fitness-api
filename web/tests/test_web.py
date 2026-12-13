@@ -1196,8 +1196,7 @@ def test_canonical_garmin_strength_roundtrip():
     def _walk(o):
         if isinstance(o, dict):
             if o.get("type") == "ExecutableStepDTO":
-                key = o.get("category") or (o.get("stepType") or {}).get("stepTypeKey")
-                found.setdefault(key, []).append(o)
+                found.setdefault(o.get("description") or "", []).append(o)
             for v in o.values():
                 _walk(v)
         elif isinstance(o, list):
@@ -1205,21 +1204,24 @@ def test_canonical_garmin_strength_roundtrip():
                 _walk(v)
 
     _walk(native)
-    squat = found["SQUAT"][0]
-    assert (squat["endCondition"] or {}).get("conditionTypeKey") == "reps"
-    assert squat["endConditionValue"] == 12.0
-    assert squat["description"] == "Squat"
-    assert found["PUSH_UP"][0]["endConditionValue"] == 10.0
-    assert found["PLANK"][0]["endConditionValue"] == 45.0
+    # Rep-based steps are manual end-steps with the movement guide
+    # (including rep target) as a plain comment — no exercise tagging.
+    squat = found["Squat x 12"][0]
+    assert (squat["endCondition"] or {}).get("conditionTypeKey") == "lap.button"
+    assert not squat.get("category")
+    assert (found["pushup x 10"][0]["endCondition"] or {}).get("conditionTypeKey") == "lap.button"
+    plank = found["Plank"][0]
+    assert (plank["endCondition"] or {}).get("conditionTypeKey") == "time"
+    assert plank["endConditionValue"] == 45.0
 
     back = garmin_to_canonical(native)
     assert back["sport"] == "strength"
     assert back["segments"][0]["repeat"] == 3
     steps = [s for seg in back["segments"] for s in seg["steps"]]
     by_movement = {s.get("movement"): s for s in steps if s.get("movement")}
-    assert by_movement["Squat"]["kind"] == "reps"
-    assert by_movement["Squat"]["reps"] == 12
+    assert by_movement["Squat x 12"]["kind"] == "lap"
     assert by_movement["Plank"]["kind"] == "duration"
+    assert by_movement["Plank"]["duration_seconds"] == 45.0
 
 
 def test_canonical_strength_validation():
