@@ -9,6 +9,6 @@ __pycache__/
 !.env.example
 .garmin/
 dist/
-# fitness-web (apps/web) local state
+# mink-web (apps/web) local state
 fitness-web.db
 apps/web/data/

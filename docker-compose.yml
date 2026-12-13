@@ -1,4 +1,6 @@
-# fitness-web — the product. The Python library in library/ is an internal
+name: mink
+
+# mink — the product. The Python library in library/ is an internal
 # utility of this app (see library/README.md) and is not deployed separately.
 #
 #   docker compose up -d --build
@@ -8,14 +10,14 @@ services:
     build:
       context: .
       dockerfile: web/Dockerfile
-    container_name: fitness-web
+    container_name: mink-web
     restart: unless-stopped
     environment:
-      - FITNESS_WEB_DATABASE_URL=${FITNESS_WEB_DATABASE_URL:-sqlite:////data/fitness-web.db}
-      - FITNESS_WEB_DATA_DIR=${FITNESS_WEB_DATA_DIR:-/data}
-      - FITNESS_WEB_SECRET_KEY=${FITNESS_WEB_SECRET_KEY:-change-me-local-dev}
-      - FITNESS_WEB_PROVIDER_MOCK=${FITNESS_WEB_PROVIDER_MOCK:-auto}
-      - FITNESS_WEB_PUBLIC_BASE_URL=${FITNESS_WEB_PUBLIC_BASE_URL:-}
+      - MINK_WEB_DATABASE_URL=${MINK_WEB_DATABASE_URL:-sqlite:////data/fitness-web.db}
+      - MINK_WEB_DATA_DIR=${MINK_WEB_DATA_DIR:-/data}
+      - MINK_WEB_SECRET_KEY=${MINK_WEB_SECRET_KEY:-${FITNESS_WEB_SECRET_KEY:-change-me-local-dev}}
+      - MINK_WEB_PROVIDER_MOCK=${MINK_WEB_PROVIDER_MOCK:-auto}
+      - MINK_WEB_PUBLIC_BASE_URL=${MINK_WEB_PUBLIC_BASE_URL:-}
     ports:
       - "${WEB_PORT:-18001}:8000"
     volumes:
@@ -29,3 +31,4 @@ services:
 
 volumes:
   web-data:
+    name: mink-web-data

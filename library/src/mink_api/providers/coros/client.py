@@ -31,15 +31,15 @@ except ImportError:  # library-only install (no server extra)
     Request = Any  # type: ignore[assignment,misc]
 from pydantic import BaseModel
 
-from fitness_api.config import BASE_URL_BY_REGION, CorosSettings
-from fitness_api.errors import (
+from mink_api.config import BASE_URL_BY_REGION, CorosSettings
+from mink_api.errors import (
     CorosApiError,
     CorosAuthError,
     CorosHttpError,
     ProviderAuthError,
     ProviderNotSupportedError,
 )
-from fitness_api.providers.base import FitnessProvider
+from mink_api.providers.base import MinkProvider
 
 SUCCESS_RESULT = "0000"
 
@@ -193,7 +193,7 @@ class Session:
     region: str = "en"
 
 
-class CorosProvider(FitnessProvider):
+class CorosProvider(MinkProvider):
     """COROS provider: Training Hub REST client. One login kept in memory."""
 
     name = "coros"
@@ -853,7 +853,7 @@ class CorosProvider(FitnessProvider):
 
 
 
-    # -- FitnessProvider interface -------------------------------------------
+    # -- MinkProvider interface -------------------------------------------
 
     async def startup(self) -> None:
         """Restore a configured session without failing app startup."""

@@ -1,7 +1,7 @@
 """Multi-provider fitness-data API wrapper.
 
 One generic router is generated per provider from the
-:class:`~app.providers.base.FitnessProvider` contract and mounted at
+:class:`~app.providers.base.MinkProvider` contract and mounted at
 ``/api/providers/<name>/...``. Providers add bespoke endpoints through
 ``register_extra_routes``. COROS additionally keeps its original flat paths
 under ``/api/...`` as a legacy alias.
@@ -22,22 +22,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from fitness_api.config import BASE_URL_BY_REGION, load_settings
-from fitness_api.errors import (
+from mink_api.config import BASE_URL_BY_REGION, load_settings
+from mink_api.errors import (
     ProviderApiError,
     ProviderAuthError,
     ProviderHttpError,
     ProviderNotSupportedError,
 )
-from fitness_api.providers import build_providers
-from fitness_api.providers.base import FitnessProvider
-from fitness_api.providers.coros.client import FILE_TYPE_API_VALUES, SPORT_TYPE_API_VALUES
-from fitness_api.providers.garmin.client import GARMIN_FILE_TYPES
+from mink_api.providers import build_providers
+from mink_api.providers.base import MinkProvider
+from mink_api.providers.coros.client import FILE_TYPE_API_VALUES, SPORT_TYPE_API_VALUES
+from mink_api.providers.garmin.client import GARMIN_FILE_TYPES
 
-logger = logging.getLogger("fitness-watch-api")
+logger = logging.getLogger("mink")
 
 settings = load_settings()
-providers: dict[str, FitnessProvider] = build_providers(settings)
+providers: dict[str, MinkProvider] = build_providers(settings)
 
 STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
 
@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Fitness Watch API Wrapper",
+    title="mink",
     description=(
         "FastAPI gateway over multiple fitness-data providers (COROS Training Hub "
         "Training Hub REST, Garmin Connect). Routes are generated per "
@@ -128,7 +128,7 @@ async def _http_handler(_: Request, exc: ProviderHttpError) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 
-def _apply_overrides(provider: FitnessProvider, request: Request) -> None:
+def _apply_overrides(provider: MinkProvider, request: Request) -> None:
     """Per-request overrides: X-<provider>-Token / X-<provider>-Region."""
     prefix = f"x-{provider.name}"
     token = request.headers.get(f"{prefix}-token", "").strip()
@@ -160,12 +160,12 @@ class WorkoutScheduleRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Generic per-provider router (built from the FitnessProvider contract)
+# Generic per-provider router (built from the MinkProvider contract)
 # ---------------------------------------------------------------------------
 
 
 def build_provider_router(
-    provider: FitnessProvider, prefix: str, *, include_schema: bool = True, include_status: bool = True
+    provider: MinkProvider, prefix: str, *, include_schema: bool = True, include_status: bool = True
 ) -> APIRouter:
     router = APIRouter(prefix=prefix, tags=[provider.name], include_in_schema=include_schema)
     ctx = SimpleNamespace(

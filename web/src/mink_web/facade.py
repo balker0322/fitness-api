@@ -17,9 +17,9 @@ import re
 from datetime import date, timedelta
 from typing import Any, Callable
 
-from fitness_api.errors import ProviderAuthError
+from mink_api.errors import ProviderAuthError
 
-from fitness_web.canonical import (
+from mink_web.canonical import (
     COROS_SPORT_CODES,
     WorkoutInput,
     canonical_sport_from_coros_activity_code,
@@ -33,16 +33,16 @@ from fitness_web.canonical import (
     garmin_to_canonical,
     translate_create,
 )
-from fitness_web.config import WebSettings
-from fitness_web.db import ProviderConnection, User, WorkoutTombstone
-from fitness_web.providers import (
+from mink_web.config import WebSettings
+from mink_web.db import ProviderConnection, User, WorkoutTombstone
+from mink_web.providers import (
     build_provider,
     decrypt_creds,
     get_connection,
     persist_garmin_tokens,
     relogin_coros,
 )
-from fitness_web.security import sign_payload, verify_payload
+from mink_web.security import sign_payload, verify_payload
 
 DELETED_MARKER = "__FITNESS_API_DELETED__::"
 # User-visible prefix for COROS scheduled workouts deleted through this
@@ -259,7 +259,7 @@ def _match_activity(
 # -- facade ------------------------------------------------------------------------
 
 
-class FitnessFacade:
+class MinkFacade:
     def __init__(self, session, settings: WebSettings, user: User, base_url: str | None = None):
         self.session = session
         self.settings = settings

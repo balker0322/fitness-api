@@ -6,8 +6,8 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from fitness_api import CorosProvider, CorosSettings
-from fitness_api.server.main import app
+from mink_api import CorosProvider, CorosSettings
+from mink_api.server.main import app
 
 client = TestClient(app)
 P = "/api/providers/coros"
@@ -165,7 +165,7 @@ def test_mcp_settings_removed():
 def test_course_dict_writes_raise_rest_guidance():
     import asyncio as _asyncio
 
-    from fitness_api.providers.coros.client import CorosApiError
+    from mink_api.providers.coros.client import CorosApiError
 
     provider = CorosProvider(CorosSettings(mock_mode="0"))
     with pytest.raises(CorosApiError, match="REST"):

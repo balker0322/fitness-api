@@ -1,26 +1,26 @@
 """Provider registry.
 
-To add a provider: implement :class:`FitnessProvider` in a new subpackage,
+To add a provider: implement :class:`MinkProvider` in a new subpackage,
 add its settings dataclass in ``app.config``, then register it here. The
 router factory in ``app.main`` and the UI pick it up from this registry.
 """
 
 from __future__ import annotations
 
-from fitness_api.config import AppSettings
-from fitness_api.providers.base import FitnessProvider
-from fitness_api.providers.coros.client import CorosProvider
-from fitness_api.providers.garmin.client import GarminProvider
+from mink_api.config import AppSettings
+from mink_api.providers.base import MinkProvider
+from mink_api.providers.coros.client import CorosProvider
+from mink_api.providers.garmin.client import GarminProvider
 
-PROVIDER_CLASSES: dict[str, type[FitnessProvider]] = {
+PROVIDER_CLASSES: dict[str, type[MinkProvider]] = {
     CorosProvider.name: CorosProvider,
     GarminProvider.name: GarminProvider,
 }
 
 
-def build_providers(settings: AppSettings) -> dict[str, FitnessProvider]:
+def build_providers(settings: AppSettings) -> dict[str, MinkProvider]:
     """Instantiate every registered provider (insertion order = UI order)."""
-    providers: dict[str, FitnessProvider] = {}
+    providers: dict[str, MinkProvider] = {}
     coros = PROVIDER_CLASSES.get("coros")
     if coros is not None:
         providers["coros"] = coros(settings.coros)  # type: ignore[arg-type]
@@ -30,4 +30,4 @@ def build_providers(settings: AppSettings) -> dict[str, FitnessProvider]:
     return providers
 
 
-__all__ = ["FitnessProvider", "PROVIDER_CLASSES", "build_providers"]
+__all__ = ["MinkProvider", "PROVIDER_CLASSES", "build_providers"]

@@ -1,8 +1,8 @@
 """Password hashing, credential encryption, signed payloads, MCP tokens.
 
 Encryption/signing key resolution (first match wins):
-1. FITNESS_WEB_MASTER_KEY (a ready-made Fernet key)
-2. FITNESS_WEB_SECRET_KEY (any string, hashed to 32 bytes)
+1. MINK_WEB_MASTER_KEY (a ready-made Fernet key)
+2. MINK_WEB_SECRET_KEY (any string, hashed to 32 bytes)
 3. A generated key persisted at <data_dir>/master.key (local installs)
 """
 
@@ -22,7 +22,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 from cryptography.fernet import Fernet
 
-from fitness_web.config import WebSettings
+from mink_web.config import WebSettings
 
 _hasher = PasswordHasher()
 

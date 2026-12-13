@@ -9,13 +9,13 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
-from fitness_api.errors import ProviderAuthError
+from mink_api.errors import ProviderAuthError
 
-import fitness_web.app as app_module
-import fitness_web.facade as facade_module
-import fitness_web.providers as providers_module
-from fitness_web.app import create_app
-from fitness_web.canonical import (
+import mink_web.app as app_module
+import mink_web.facade as facade_module
+import mink_web.providers as providers_module
+from mink_web.app import create_app
+from mink_web.canonical import (
     WorkoutInput,
     canonical_to_coros_rest,
     canonical_to_garmin,
@@ -25,8 +25,8 @@ from fitness_web.canonical import (
     coros_to_canonical,
     garmin_to_canonical,
 )
-from fitness_web.config import WebSettings
-from fitness_web.facade import DELETED_MARKER
+from mink_web.config import WebSettings
+from mink_web.facade import DELETED_MARKER
 
 
 # -- fakes ------------------------------------------------------------------------
@@ -519,7 +519,7 @@ def test_mcp_initialize_and_tools_list(client):
     connect(client, "coros")
     token = mcp_token(client)
     init = mcp_initialize(client, token)
-    assert init["result"]["serverInfo"]["name"] == "fitness-api"
+    assert init["result"]["serverInfo"]["name"] == "mink"
     tools = mcp_call(client, token, "tools/list")["result"]["tools"]
     names = {t["name"] for t in tools}
     assert {
@@ -957,7 +957,7 @@ def test_schedule_completion_status_garmin_workout_id_match(client):
 
 
 def test_scheduled_status_missed_and_scheduled_unit():
-    from fitness_web.facade import FitnessFacade, _match_activity
+    from mink_web.facade import MinkFacade, _match_activity
 
     records = [
         {
@@ -976,7 +976,7 @@ def test_scheduled_status_missed_and_scheduled_unit():
     )
     assert hit is not None
 
-    facade = FitnessFacade.__new__(FitnessFacade)
+    facade = MinkFacade.__new__(MinkFacade)
     assert facade._scheduled_status("2000-01-01", "X", None, None, []) == (
         "missed",
         None,
@@ -1732,7 +1732,7 @@ def test_coros_rest_to_canonical_roundtrip():
 def test_connect_coros_requires_email_password():
     import asyncio as _asyncio
 
-    from fitness_web.providers import connect_coros as _real_connect_coros
+    from mink_web.providers import connect_coros as _real_connect_coros
 
     with pytest.raises(ProviderAuthError, match="requires email and password"):
         _asyncio.run(_real_connect_coros(WebSettings(), {}))
@@ -1743,7 +1743,7 @@ def test_connect_coros_requires_email_password():
 def test_coros_rest_endurance_translator_pace_distance_and_repeat():
     import asyncio as _asyncio
 
-    from fitness_web.canonical import (
+    from mink_web.canonical import (
         WorkoutInput,
         canonical_to_coros_rest_endurance,
     )
@@ -1793,7 +1793,7 @@ def test_coros_rest_endurance_translator_pace_distance_and_repeat():
 def test_coros_rest_endurance_translator_swimming_and_trail():
     import asyncio as _asyncio
 
-    from fitness_web.canonical import (
+    from mink_web.canonical import (
         WorkoutInput,
         canonical_to_coros_rest_endurance,
     )
@@ -1825,7 +1825,7 @@ def test_coros_rest_endurance_translator_swimming_and_trail():
 
 
 def test_coros_rest_endurance_readback_mcp_shape():
-    from fitness_web.canonical import coros_rest_endurance_to_canonical
+    from mink_web.canonical import coros_rest_endurance_to_canonical
 
     entry = {
         "name": "Server Written",
@@ -1853,11 +1853,11 @@ def test_coros_rest_endurance_readback_mcp_shape():
 def test_facade_coros_rest_scheduled_create_and_get(client):
     import asyncio as _asyncio
 
-    from fitness_web.canonical import WorkoutInput
-    from fitness_web.db import User
-    from fitness_web.facade import FitnessFacade
-    from fitness_web.providers import decrypt_creds, get_connection
-    from fitness_web.security import encrypt_json
+    from mink_web.canonical import WorkoutInput
+    from mink_web.db import User
+    from mink_web.facade import MinkFacade
+    from mink_web.providers import decrypt_creds, get_connection
+    from mink_web.security import encrypt_json
 
     register(client)
     connect(client, "coros")
@@ -1872,7 +1872,7 @@ def test_facade_coros_rest_scheduled_create_and_get(client):
     conn.credentials_encrypted = encrypt_json(settings, creds)
     session.commit()
     user = session.query(User).filter(User.id == me["id"]).first()
-    facade = FitnessFacade(session, settings, user)
+    facade = MinkFacade(session, settings, user)
 
     async def run():
         created = await facade.create_scheduled_workout(
@@ -1919,11 +1919,11 @@ def test_facade_coros_rest_scheduled_create_and_get(client):
 def test_facade_coros_rest_template_crud_and_scheduled_update(client):
     import asyncio as _asyncio
 
-    from fitness_web.canonical import WorkoutInput
-    from fitness_web.db import User
-    from fitness_web.facade import FitnessFacade
-    from fitness_web.providers import decrypt_creds, get_connection
-    from fitness_web.security import encrypt_json
+    from mink_web.canonical import WorkoutInput
+    from mink_web.db import User
+    from mink_web.facade import MinkFacade
+    from mink_web.providers import decrypt_creds, get_connection
+    from mink_web.security import encrypt_json
 
     register(client)
     connect(client, "coros")
@@ -1936,7 +1936,7 @@ def test_facade_coros_rest_template_crud_and_scheduled_update(client):
     conn.credentials_encrypted = encrypt_json(settings, creds)
     session.commit()
     user = session.query(User).filter(User.id == me["id"]).first()
-    facade = FitnessFacade(session, settings, user)
+    facade = MinkFacade(session, settings, user)
     coros = FAKES["coros"]
 
     run_v1 = WorkoutInput(

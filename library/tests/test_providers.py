@@ -2,7 +2,7 @@
 
 from fastapi.testclient import TestClient
 
-from fitness_api.server.main import app
+from mink_api.server.main import app
 
 client = TestClient(app)
 

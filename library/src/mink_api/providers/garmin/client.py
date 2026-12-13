@@ -25,13 +25,13 @@ try:  # only required when the optional server extra registers routes
 except ImportError:  # library-only install (no server extra)
     Request = Any  # type: ignore[assignment,misc]
 
-from fitness_api.config import GarminSettings
-from fitness_api.errors import (
+from mink_api.config import GarminSettings
+from mink_api.errors import (
     ProviderApiError,
     ProviderAuthError,
     ProviderHttpError,
 )
-from fitness_api.providers.base import FitnessProvider
+from mink_api.providers.base import MinkProvider
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +113,7 @@ def _translate(exc: Exception) -> Exception:
     return ProviderHttpError(f"Unexpected Garmin upstream error: {exc}", status=502)
 
 
-class GarminProvider(FitnessProvider):
+class GarminProvider(MinkProvider):
     name = "garmin"
     display_name = "Garmin Connect"
     capabilities = {
@@ -207,7 +207,7 @@ class GarminProvider(FitnessProvider):
         await asyncio.to_thread(api.login, self.settings.token_dir or None)
         return api
 
-    # -- FitnessProvider: lifecycle -----------------------------------------------
+    # -- MinkProvider: lifecycle -----------------------------------------------
 
     async def startup(self) -> None:
         if self._mock:
@@ -276,7 +276,7 @@ class GarminProvider(FitnessProvider):
             return _mock_profile(self._email or self.settings.email)
         return await self._call("get_user_profile")
 
-    # -- FitnessProvider: activities ------------------------------------------------
+    # -- MinkProvider: activities ------------------------------------------------
 
     async def list_activities(
         self,
@@ -388,7 +388,7 @@ class GarminProvider(FitnessProvider):
         await self._call("delete_activity", str(activity_id))
         return None
 
-    # -- FitnessProvider: health ------------------------------------------------------
+    # -- MinkProvider: health ------------------------------------------------------
 
     async def get_daily_summary(self, date_: str) -> Any:
         if self._mock:
@@ -438,7 +438,7 @@ class GarminProvider(FitnessProvider):
             return _mock_stats(_iso_date(date_))
         return await self._call("get_stats", _iso_date(date_))
 
-    # -- FitnessProvider: uploads -------------------------------------------------------
+    # -- MinkProvider: uploads -------------------------------------------------------
 
     async def upload_activity(self, file_bytes: bytes, filename: str) -> Any:
         ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
@@ -472,7 +472,7 @@ class GarminProvider(FitnessProvider):
             return {"upload": result, "mock": False}
         return {"upload": {"message": str(result)}, "mock": False}
 
-    # -- FitnessProvider: scheduled workouts ---------------------------------------
+    # -- MinkProvider: scheduled workouts ---------------------------------------
     # The garminconnect library exposes the full workout-service surface:
     # library CRUD plus calendar scheduling. Payloads are Garmin workout JSON
     # dicts (the shape get_workout returns); dates accept yyyyMMdd or

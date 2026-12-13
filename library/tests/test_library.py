@@ -2,8 +2,8 @@
 
 import asyncio
 
-from fitness_api import CorosProvider, GarminProvider
-from fitness_api.config import CorosSettings, GarminSettings
+from mink_api import CorosProvider, GarminProvider
+from mink_api.config import CorosSettings, GarminSettings
 
 
 def test_library_providers_in_mock_mode():

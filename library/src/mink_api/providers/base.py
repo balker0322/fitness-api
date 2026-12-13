@@ -19,10 +19,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 
-from fitness_api.errors import ProviderNotSupportedError
+from mink_api.errors import ProviderNotSupportedError
 
 
-class FitnessProvider(ABC):
+class MinkProvider(ABC):
     #: URL-safe provider id, used in paths (/api/providers/<name>/...).
     name: str = ""
     #: Human-readable label shown in the UI.

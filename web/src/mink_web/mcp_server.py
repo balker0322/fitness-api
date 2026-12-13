@@ -26,13 +26,13 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from fitness_web.canonical import WorkoutInput
-from fitness_web.db import User
-from fitness_web.facade import FacadeError, FitnessFacade
+from mink_web.canonical import WorkoutInput
+from mink_web.db import User
+from mink_web.facade import FacadeError, MinkFacade
 
 # (settings, session_factory, user_id, base_url) set by the ASGI middleware.
 _current: ContextVar[tuple[Any, Any, int, str | None] | None] = ContextVar(
-    "fitness_web_mcp_user", default=None
+    "mink_web_mcp_user", default=None
 )
 
 
@@ -55,7 +55,7 @@ async def _run(fn):
         user = session.get(User, user_id)
         if user is None:
             raise RuntimeError("Unauthorized MCP request.")
-        facade = FitnessFacade(session, settings, user, base_url=base_url)
+        facade = MinkFacade(session, settings, user, base_url=base_url)
         try:
             return await fn(facade)
         except FacadeError as exc:
@@ -87,7 +87,7 @@ async def _with_provider(result_coro, provider: str | None) -> dict[str, Any]:
 
 def build_mcp_server() -> FastMCP:
     mcp = FastMCP(
-        "fitness-api",
+        "mink",
         stateless_http=True,
         json_response=True,
         streamable_http_path="/",
@@ -104,7 +104,7 @@ def build_mcp_server() -> FastMCP:
 
     @mcp.tool()
     async def get_capabilities() -> dict[str, Any]:
-        """Describe the connected fitness account: whether it's connected,
+        """Describe the connected account: whether it's connected,
         whether authorization is still valid, and which operations
         (profile, activities, scheduled workouts) are available. Call this to learn what's
         possible before attempting an operation.

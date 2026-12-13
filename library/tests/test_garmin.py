@@ -2,7 +2,7 @@
 
 from fastapi.testclient import TestClient
 
-from fitness_api.server.main import app
+from mink_api.server.main import app
 
 client = TestClient(app)
 P = "/api/providers/garmin"
@@ -126,7 +126,7 @@ def test_delete_activity_mock():
 
 def test_mock_enabled_with_empty_token_dir(tmp_path):
     """Regression: an existing-but-empty GARMIN_TOKEN_DIR must still mock."""
-    from fitness_api.config import GarminSettings
+    from mink_api.config import GarminSettings
 
     empty = tmp_path / "tokens"; empty.mkdir()
     assert GarminSettings(token_dir=str(empty)).mock_enabled is True
@@ -138,8 +138,8 @@ def test_garmin_by_date_kwarg_name():
     """Regression: garminconnect uses activitytype= (no underscore)."""
     import asyncio
 
-    from fitness_api.config import GarminSettings
-    from fitness_api.providers.garmin.client import GarminProvider
+    from mink_api.config import GarminSettings
+    from mink_api.providers.garmin.client import GarminProvider
 
     class FakeApi:
         def __init__(self):
@@ -201,8 +201,8 @@ def test_workouts_mock_crud():
 def test_scheduled_workout_mock_schedule_and_unschedule():
     import asyncio
 
-    from fitness_api.config import GarminSettings
-    from fitness_api.providers.garmin.client import GarminProvider
+    from mink_api.config import GarminSettings
+    from mink_api.providers.garmin.client import GarminProvider
 
     provider = GarminProvider(GarminSettings())
     schedule = asyncio.run(provider.get_schedule("2026-12-20", "2026-12-27"))

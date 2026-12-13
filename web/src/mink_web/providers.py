@@ -19,16 +19,16 @@ from urllib.parse import urlencode
 import httpx
 from sqlalchemy.exc import IntegrityError
 
-from fitness_api import CorosProvider, CorosSettings, GarminProvider, GarminSettings
-from fitness_api.errors import ProviderAuthError
+from mink_api import CorosProvider, CorosSettings, GarminProvider, GarminSettings
+from mink_api.errors import ProviderAuthError
 
-from fitness_web.config import WebSettings
-from fitness_web.db import (
+from mink_web.config import WebSettings
+from mink_web.db import (
     ProviderConnection,
     User,
     WorkoutTombstone,
 )
-from fitness_web.security import (
+from mink_web.security import (
     decrypt_json,
     decrypt_text,
     encrypt_json,

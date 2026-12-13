@@ -64,7 +64,7 @@ function AuthPage({ onAuthed }) {
   return (
     <div className="auth-wrap">
       <div className="card auth-card">
-        <h1>fitness-web</h1>
+        <h1>mink-web</h1>
         <p className="muted" style={{ margin: 0 }}>
           One place for your training accounts and workouts.
         </p>
@@ -125,7 +125,7 @@ export default function App() {
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand">fitness<span>-web</span></div>
+        <div className="brand">mink</div>
         {NAV.map((item) => (
           <button
             key={item.id}

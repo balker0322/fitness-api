@@ -1,6 +1,6 @@
 """FastAPI app: accounts, one-time provider connections, per-user MCP.
 
-Run: uvicorn fitness_web.app:app --port 18001
+Run: uvicorn mink_web.app:app --port 18001
 """
 
 from __future__ import annotations
@@ -16,13 +16,13 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
-from fitness_api.errors import ProviderAuthError, ProviderHttpError
-from fitness_web import mcp_server
-from fitness_web.canonical import WorkoutInput
-from fitness_web.config import WebSettings
-from fitness_web.facade import FacadeAuthRequired, FacadeError, FacadeNotFound, FitnessFacade
-from fitness_web.db import ProviderConnection, User, make_engine, make_session_factory
-from fitness_web.providers import (
+from mink_api.errors import ProviderAuthError, ProviderHttpError
+from mink_web import mcp_server
+from mink_web.canonical import WorkoutInput
+from mink_web.config import WebSettings
+from mink_web.facade import FacadeAuthRequired, FacadeError, FacadeNotFound, MinkFacade
+from mink_web.db import ProviderConnection, User, make_engine, make_session_factory
+from mink_web.providers import (
     connect_coros,
     connect_garmin,
     decrypt_creds,
@@ -30,7 +30,7 @@ from fitness_web.providers import (
     get_connection,
     save_connection,
 )
-from fitness_web.security import (
+from mink_web.security import (
     generate_mcp_token,
     hash_mcp_token,
     hash_password,
@@ -40,7 +40,7 @@ from fitness_web.security import (
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
-SESSION_COOKIE = "fitness_web_session"
+SESSION_COOKIE = "mink_web_session"
 PROVIDERS = ("coros", "garmin")
 
 
@@ -124,7 +124,7 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
         async with mcp_app_server.session_manager.run():
             yield
 
-    app = FastAPI(title="fitness-web", lifespan=lifespan)
+    app = FastAPI(title="mink", lifespan=lifespan)
     app.state.settings = settings
     app.state.session_factory = session_factory
     app.add_middleware(McpAuthMiddleware, settings=settings, session_factory=session_factory)
@@ -214,7 +214,7 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
         page = STATIC_DIR / "index.html"
         if page.exists():
             return FileResponse(page)
-        return JSONResponse({"detail": "fitness-web up. UI not bundled."})
+        return JSONResponse({"detail": "mink-web up. UI not bundled."})
 
     # -- auth ---------------------------------------------------------------------
 
@@ -323,8 +323,8 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
 
     # -- dashboard data (aggregates every connected account) ---------------------
 
-    def _facade(request: Request, user: User, db: Session) -> FitnessFacade:
-        return FitnessFacade(db, settings, user, base_url=public_base(request))
+    def _facade(request: Request, user: User, db: Session) -> MinkFacade:
+        return MinkFacade(db, settings, user, base_url=public_base(request))
 
     def _data_error(exc: Exception) -> HTTPException:
         if isinstance(exc, FacadeAuthRequired):

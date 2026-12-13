@@ -1,4 +1,4 @@
-# fitness-web
+# mink
 
 One web app for all your fitness accounts. Connect **COROS** and/or
 **Garmin** (one account per provider — connect both at once), browse your
@@ -7,7 +7,7 @@ to AI assistants through a per-user MCP server.
 
 ```
 ┌─────────────┐   ┌──────────────────┐   ┌──────────────┐
-│ React       │──▶│ fitness-web      │──▶│ library/     │
+│ React       │──▶│ mink          │──▶│ library/     │
 │ dashboard   │   │ accounts, creds, │   │ COROS MCP +  │
 │ (web/ui)    │◀──│ MCP endpoint     │◀──│ Garmin API   │
 └─────────────┘   └──────────────────┘   └──────────────┘
@@ -24,9 +24,9 @@ Terminology is consistent everywhere (dashboard, API, MCP):
 Prereqs: Docker with Compose.
 
 ```bash
-git clone https://github.com/balker0322/fitness-api.git
-cd fitness-api
-cp .env.example .env        # set FITNESS_WEB_SECRET_KEY to a long random value
+git clone https://github.com/balker0322/mink.git
+cd mink
+cp .env.example .env        # set MINK_WEB_SECRET_KEY to a long random value
 docker compose up -d --build
 open http://127.0.0.1:18001
 ```
@@ -48,13 +48,13 @@ Data persists in the `web-data` Docker volume (SQLite by default).
 | Variable | Default | Purpose |
 |---|---|---|
 | `WEB_PORT` | `18001` | Host port (app listens on 8000 in-container) |
-| `FITNESS_WEB_SECRET_KEY` | `change-me-local-dev` | Derives credential-encryption + signing keys. **Set a long random value in production; changing it later makes stored provider credentials unreadable.** |
-| `FITNESS_WEB_DATABASE_URL` | `sqlite:////data/fitness-web.db` | Any SQLAlchemy URL (e.g. Postgres) |
-| `FITNESS_WEB_PROVIDER_MOCK` | `auto` | `auto` = mock data only when unconfigured, `1` = always mock, `0` = never mock |
-| `FITNESS_WEB_PUBLIC_BASE_URL` | *(derived)* | Public origin, e.g. `https://fitness.example.com` — needed so the COROS OAuth redirect and MCP links point at the right place when deployed |
+| `MINK_WEB_SECRET_KEY` | `change-me-local-dev` | Derives credential-encryption + signing keys. **Set a long random value in production; changing it later makes stored provider credentials unreadable.** |
+| `MINK_WEB_DATABASE_URL` | `sqlite:////data/fitness-web.db` | Any SQLAlchemy URL (e.g. Postgres) |
+| `MINK_WEB_PROVIDER_MOCK` | `auto` | `auto` = mock data only when unconfigured, `1` = always mock, `0` = never mock |
+| `MINK_WEB_PUBLIC_BASE_URL` | *(derived)* | Public origin, e.g. `https://mink.example.com` — needed so the COROS OAuth redirect and MCP links point at the right place when deployed |
 
 For a public deployment, terminate TLS in front of the app (reverse
-proxy) and set `FITNESS_WEB_PUBLIC_BASE_URL` accordingly.
+proxy) and set `MINK_WEB_PUBLIC_BASE_URL` accordingly.
 
 ## MCP server
 
@@ -69,7 +69,7 @@ Point any MCP client at it, e.g.:
 ```json
 {
   "mcpServers": {
-    "fitness": { "url": "https://your-host/mcp/<token>" }
+    "mink": { "url": "https://your-host/mcp/<token>" }
   }
 }
 ```
@@ -138,7 +138,7 @@ docker compose up -d --build
 ## Security notes
 
 - Provider credentials are encrypted at rest with keys derived from
-  `FITNESS_WEB_SECRET_KEY`; MCP tokens are stored hashed.
+  `MINK_WEB_SECRET_KEY`; MCP tokens are stored hashed.
 - COROS connects via official OAuth (browser authorization) — the app
   never sees your COROS password in that flow.
 - Keep `.env` out of git (it is gitignored) and serve over HTTPS when
