@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+from datetime import date, timedelta
 from typing import Any, Callable
 
 from fitness_api.errors import ProviderAuthError
@@ -340,9 +341,10 @@ class FitnessFacade:
                 "get": supported,
                 "create": supported,
                 "update": supported,
-                "schedule": supported,
+                "assignToSchedule": supported,
                 "delete": supported,
             },
+            "schedule": {"list": provider_name == "coros"},
             "browserAuthorization": provider_name == "coros",
         }
 
@@ -529,6 +531,48 @@ class FitnessFacade:
             provider_name, lambda p: p.schedule_workout(native_id, native_date)
         )
         return {"id": opaque_id, "scheduledDate": date}
+
+    async def list_schedule(
+        self, start_date: str | None = None, end_date: str | None = None
+    ) -> dict[str, Any]:
+        """Planned workouts assigned to calendar dates in a range.
+
+        Terminology: *activities* are recorded workouts;
+        *workouts* are saved templates; *schedule* entries are the
+        planned occurrences of workouts on specific dates.
+        """
+        provider_name = self._default_provider_name()
+        if not self._capabilities(provider_name)["schedule"]["list"]:
+            raise FacadeError(
+                "Reading the schedule is not available for the connected account."
+            )
+        today = date.today()
+        start = start_date or today.isoformat()
+        end = end_date or (today + timedelta(days=13)).isoformat()
+        result = await self._execute(
+            provider_name, lambda p: p.get_schedule(start, end)
+        )
+        items = _find_items(result, ("scheduleList", "schedules", "list", "items"))
+        scheduled: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            day = _first_str(item, ("date",))
+            if not day:
+                hd = _first_str(item, ("happenDay",)) or ""
+                day = f"{hd[:4]}-{hd[4:6]}-{hd[6:8]}" if len(hd) == 8 and hd.isdigit() else hd
+            title = _first_str(item, ("workoutName", "name", "title"))
+            native = (
+                _first_str(item, ("idInPlan", "workoutId", "id")) or title or day or ""
+            )
+            scheduled.append(
+                {
+                    "id": self._opaque(provider_name, f"schedule:{day}:{native}"),
+                    "date": day,
+                    "title": title,
+                }
+            )
+        return {"schedule": scheduled, "count": len(scheduled)}
 
     async def delete_workout(self, opaque_id: str) -> dict[str, Any]:
         provider_name, native_id, _sport = await self._resolve_pair(opaque_id)

@@ -23,7 +23,10 @@ training-load and schedule reads all go through COROS's official MCP
 tools, so a browser-only COROS connection serves the full tool set.
 The MCP surface is provider-abstract: agents see one connected
 account (`get_capabilities` reports authorization state and the
-operations available, without naming providers), and if an agent hits
+operations available, without naming providers), with consistent
+terminology throughout — *activities* are recorded workouts,
+*workouts* are saved templates, and the *schedule* holds planned
+occurrences (`list_schedule` reads it where supported). If an agent hits
 a missing-authorization error it can call the parameterless
 `connect_account` tool to get a fresh sign-in link. When the app is reachable under a public
 origin, set `FITNESS_WEB_PUBLIC_BASE_URL` so the OAuth redirect URI

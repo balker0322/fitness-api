@@ -80,9 +80,13 @@ def build_mcp_server() -> FastMCP:
     async def get_capabilities() -> dict[str, Any]:
         """Describe the connected fitness account: whether it's connected,
         whether authorization is still valid, and which operations
-        (profile, activities, workout CRUD/schedule/delete, browser
-        authorization) are available. Call this to learn what's
-        possible before attempting an operation."""
+        (profile, activities, workout templates, schedule reading,
+        browser authorization) are available. Call this to learn what's
+        possible before attempting an operation.
+
+        Terminology used by all tools: activities are recorded
+        (completed) workouts; workouts are saved templates; the
+        schedule holds planned workout occurrences on calendar dates."""
         return await _run(lambda f: f.get_capabilities())
 
     @mcp.tool()
@@ -104,7 +108,8 @@ def build_mcp_server() -> FastMCP:
         end_date: str | None = None,
         sport: str | None = None,
     ) -> dict[str, Any]:
-        """List recent activities from the connected fitness account.
+        """List recent activities — recorded (completed) workouts — from
+        the connected account.
 
         Dates are yyyy-mm-dd. Sport is a canonical name such as running,
         cycling, or swimming. Returns summaries with opaque ids; pass an
@@ -123,12 +128,18 @@ def build_mcp_server() -> FastMCP:
 
     @mcp.tool()
     async def list_workouts() -> dict[str, Any]:
-        """List saved workouts in the connected account's workout library."""
+        """List saved workout templates in the workout library.
+
+        Templates are reusable workout definitions. A template placed
+        on a calendar date appears in list_schedule, not here; an
+        empty library does not mean the schedule is empty.
+        """
         return await _run(lambda f: f.list_workouts())
 
     @mcp.tool()
     async def get_workout(workout_id: str) -> dict[str, Any]:
-        """Get one workout in canonical form by the id from list_workouts."""
+        """Get one saved workout template in canonical form, by the id
+        from list_workouts."""
         return await _run(lambda f: f.get_workout(workout_id))
 
     @mcp.tool()
@@ -138,7 +149,7 @@ def build_mcp_server() -> FastMCP:
         segments: list[dict[str, Any]],
         date: str | None = None,
     ) -> dict[str, Any]:
-        """Create a structured workout and optionally schedule it.
+        """Create a structured workout template and optionally schedule it.
 
         sport: running, cycling, trail_running, swimming, strength,
         walking, hiking, or other.
@@ -147,8 +158,9 @@ def build_mcp_server() -> FastMCP:
           {"kind": "distance", "distance_meters": 400, "intensity": "interval"},
           {"kind": "lap"}]}]
         intensity: warmup, interval, recovery, cooldown, rest, or active.
-        date: optional yyyy-mm-dd; when given the workout is also placed
-        on the calendar for that date.
+        date: optional yyyy-mm-dd; when given, a scheduled occurrence
+        of the new workout is also placed on the schedule for that
+        date (visible via list_schedule).
         """
         workout = _workout(name, sport, segments)
         return await _run(lambda f: f.create_workout(workout, date=date))
@@ -160,18 +172,38 @@ def build_mcp_server() -> FastMCP:
         sport: str,
         segments: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Replace a workout's full content. Same shape as create_workout."""
+        """Replace a saved workout template's full content. Same shape
+        as create_workout. (Already-scheduled occurrences are not
+        changed by editing the template.)"""
         workout = _workout(name, sport, segments)
         return await _run(lambda f: f.update_workout(workout_id, workout))
 
     @mcp.tool()
     async def schedule_workout(workout_id: str, date: str) -> dict[str, Any]:
-        """Place an existing library workout on the calendar (yyyy-mm-dd)."""
+        """Assign a saved workout template to a calendar date, creating
+        a scheduled occurrence (visible via list_schedule). Date is
+        yyyy-mm-dd."""
         return await _run(lambda f: f.schedule_workout(workout_id, date))
 
     @mcp.tool()
+    async def list_schedule(
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
+        """List planned workouts on the schedule within a date range.
+
+        Schedule entries are workout occurrences assigned to specific
+        calendar dates — distinct from the workout template library
+        (list_workouts) and from recorded activities (list_activities).
+        Dates are yyyy-mm-dd; when omitted, the range defaults to
+        today through the next 14 days. Check
+        capabilities.schedule.list via get_capabilities first.
+        """
+        return await _run(lambda f: f.list_schedule(start_date, end_date))
+
+    @mcp.tool()
     async def delete_workout(workout_id: str) -> dict[str, Any]:
-        """Delete a workout from the library."""
+        """Delete a saved workout template from the library."""
         return await _run(lambda f: f.delete_workout(workout_id))
 
     return mcp

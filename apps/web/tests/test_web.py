@@ -78,6 +78,19 @@ class FakeCorosProvider:
         self.scheduled = (workout_id, date)
         return {}
 
+    async def get_schedule(self, start_date, end_date, **kwargs):
+        return {
+            "scheduleList": [
+                {
+                    "happenDay": "20261220",
+                    "date": "2026-12-20",
+                    "workoutName": "Tempo Run",
+                    "planId": "plan1",
+                    "idInPlan": "7",
+                }
+            ]
+        }
+
     async def delete_workout(self, workout_id):  # upstream unsupported; facade must not call
         self.deleted_hard = True
         raise AssertionError("hard delete must not be called for COROS")
@@ -578,6 +591,44 @@ def test_mcp_capabilities_garmin_and_connect_guidance(client):
     out = mcp_tool(client, token, "connect_account", {})
     assert "authorizationUrl" not in out
     assert out["dashboardUrl"].endswith("/")
+
+
+def test_mcp_list_schedule_coros(client):
+    register(client)
+    connect(client, "coros")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+
+    caps = mcp_tool(client, token, "get_capabilities")
+    assert caps["capabilities"]["schedule"]["list"] is True
+    assert caps["capabilities"]["workouts"]["assignToSchedule"] is True
+
+    out = mcp_tool(
+        client, token, "list_schedule",
+        {"start_date": "2026-12-14", "end_date": "2026-12-27"},
+    )
+    assert out["count"] == 1
+    entry = out["schedule"][0]
+    assert entry["date"] == "2026-12-20"
+    assert entry["title"] == "Tempo Run"
+    assert "coros" not in str(out).lower()
+
+
+def test_mcp_list_schedule_unavailable_for_garmin(client):
+    register(client)
+    connect(client, "garmin")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+
+    caps = mcp_tool(client, token, "get_capabilities")
+    assert caps["capabilities"]["schedule"]["list"] is False
+
+    body = mcp_call(
+        client, token, "tools/call",
+        {"name": "list_schedule", "arguments": {}}, rpc_id=9,
+    )
+    assert "not available" in str(body).lower()
+    assert "garmin" not in str(body).lower()
 
 
 def test_coros_auth_error_is_translated(client):

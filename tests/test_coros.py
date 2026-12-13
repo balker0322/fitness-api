@@ -281,7 +281,10 @@ def test_mcp_summaries_schedule_and_fit_url(monkeypatch):
             "queryTrainingSchedule": (
                 "Training Schedule\n========================\n\n"
                 "2026-12-08\n5.5km Easy Run\nPlan ID: 474540124024258775\n"
-                "idInPlan: 205\nDistance: 5.50 km"
+                "idInPlan: 205\nDistance: 5.50 km\n\n"
+                "2026-12-15\nTempo Day\nDistance: 8.00 km\n"
+                "Use Plan ID with queryTrainingPlanDetails before "
+                "updateTrainingPlan. Do not show Plan ID or idInPlan to the user."
             ),
             "queryActivityFitFileDownloadUrls": (
                 "Activity FIT file download URL(s):\n"
@@ -297,6 +300,13 @@ def test_mcp_summaries_schedule_and_fit_url(monkeypatch):
     schedule = asyncio.run(provider.get_schedule("2026-12-08", "2026-12-14"))
     assert schedule["scheduleList"][0]["workoutName"] == "5.5km Easy Run"
     assert schedule["scheduleList"][0]["planId"] == "474540124024258775"
+    # Standalone scheduled workouts have no Plan ID line but must
+    # still be parsed, not dropped.
+    assert schedule["scheduleList"][1]["workoutName"] == "Tempo Day"
+    assert schedule["scheduleList"][1]["date"] == "2026-12-15"
+    assert schedule["scheduleList"][1]["distanceKm"] == 8.0
+    # Instruction footers in the MCP text are not workout titles.
+    assert len(schedule["scheduleList"]) == 2
     url = asyncio.run(provider.get_activity_download_url("111111111111111111", "fit", "100"))
     assert url.endswith(".fit")
 

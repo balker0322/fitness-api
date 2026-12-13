@@ -1237,24 +1237,40 @@ def _parse_training_schedule(text: str) -> list[dict[str, Any]]:
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         day = m.group(1)
         current: dict[str, Any] | None = None
-        for raw in text[m.end() : end].splitlines():
-            line = raw.strip()
-            if not line or set(line) <= {"=", "-"}:
-                continue
-            if line.startswith("Plan ID:"):
-                current = {
-                    "happenDay": day.replace("-", ""),
-                    "date": day,
-                    "workoutName": current.get("workoutName") if current else None,
-                    "planId": line.split(":", 1)[1].strip(),
-                }
+
+        def _commit() -> None:
+            if current is not None and current.get("workoutName"):
                 entries.append(current)
+
+        lines = [
+            ln.strip()
+            for ln in text[m.end() : end].splitlines()
+            if ln.strip() and not set(ln.strip()) <= {"=", "-"}
+        ]
+        for idx, line in enumerate(lines):
+            if line.startswith("Plan ID:"):
+                if current is None:
+                    current = {"happenDay": day.replace("-", ""), "date": day}
+                current["planId"] = line.split(":", 1)[1].strip()
             elif line.startswith("idInPlan:") and current is not None:
                 current["idInPlan"] = line.split(":", 1)[1].strip()
             elif line.startswith("Distance:") and current is not None:
                 current["distanceKm"] = _float_search(r"[0-9]+(?:\.[0-9]+)?", line)
             elif ": " not in line:
-                current = {"workoutName": line}
+                # A real entry title is followed by its field lines.
+                # Footer/instruction sentences (e.g. "Use Plan ID with
+                # queryTrainingPlanDetails before updateTrainingPlan…")
+                # are not: skip those.
+                nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
+                if not nxt.startswith(("Plan ID:", "idInPlan:", "Distance:")):
+                    continue
+                _commit()
+                current = {
+                    "happenDay": day.replace("-", ""),
+                    "date": day,
+                    "workoutName": line,
+                }
+        _commit()
     return entries
 
 
