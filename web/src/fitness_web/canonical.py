@@ -30,6 +30,11 @@ class StepInput(BaseModel):
     distance_meters: float | None = None
     # warmup | interval | recovery | cooldown | rest | active
     intensity: str | None = None
+    # Optional absolute pace target in seconds per km: min is the
+    # fastest pace (270 = 4:30/km), max the slowest (300 = 5:00/km).
+    # Both or neither.
+    pace_min_seconds_per_km: float | None = None
+    pace_max_seconds_per_km: float | None = None
 
 
 class SegmentInput(BaseModel):
@@ -52,6 +57,21 @@ class WorkoutInput(BaseModel):
                     raise ValueError("duration steps require duration_seconds")
                 if step.kind == "distance" and not step.distance_meters:
                     raise ValueError("distance steps require distance_meters")
+                pace_min, pace_max = (
+                    step.pace_min_seconds_per_km,
+                    step.pace_max_seconds_per_km,
+                )
+                if (pace_min is None) != (pace_max is None):
+                    raise ValueError(
+                        "pace targets require both pace_min_seconds_per_km "
+                        "and pace_max_seconds_per_km"
+                    )
+                if pace_min is not None and pace_max is not None:
+                    if pace_min <= 0 or pace_max <= 0 or pace_min > pace_max:
+                        raise ValueError(
+                            "pace target requires 0 < pace_min_seconds_per_km "
+                            "<= pace_max_seconds_per_km"
+                        )
         return self
 
 
@@ -158,9 +178,9 @@ def _garmin_step(step: StepInput, order: int):
     )
 
     if step.kind == "distance":
-        return create_distance_interval_step(float(step.distance_meters or 0), order)
-    if step.kind in ("lap", "open"):
-        return ExecutableStep(
+        built = create_distance_interval_step(float(step.distance_meters or 0), order)
+    elif step.kind in ("lap", "open"):
+        built = ExecutableStep(
             stepOrder=order,
             stepType={"stepTypeId": 3, "stepTypeKey": "interval", "displayOrder": 3},
             endCondition={"conditionTypeId": 2, "conditionTypeKey": "lap.button", "displayOrder": 2},
@@ -171,15 +191,27 @@ def _garmin_step(step: StepInput, order: int):
                 "displayOrder": 1,
             },
         )
-    seconds = float(step.duration_seconds or 0)
-    intensity = (step.intensity or "").lower()
-    if intensity == "warmup":
-        return create_warmup_step(seconds, order)
-    if intensity == "cooldown":
-        return create_cooldown_step(seconds, order)
-    if intensity in ("recovery", "rest"):
-        return create_recovery_step(seconds, order)
-    return create_interval_step(seconds, order)
+    else:
+        seconds = float(step.duration_seconds or 0)
+        intensity = (step.intensity or "").lower()
+        if intensity == "warmup":
+            built = create_warmup_step(seconds, order)
+        elif intensity == "cooldown":
+            built = create_cooldown_step(seconds, order)
+        elif intensity in ("recovery", "rest"):
+            built = create_recovery_step(seconds, order)
+        else:
+            built = create_interval_step(seconds, order)
+    if step.pace_min_seconds_per_km is not None and step.pace_max_seconds_per_km is not None:
+        # Garmin pace targets are speeds in m/s: lower = slowest pace.
+        built.targetType = {
+            "workoutTargetTypeId": 6,  # TargetType.PACE_ZONE
+            "workoutTargetTypeKey": "pace.zone",
+            "displayOrder": 1,
+        }
+        built.targetValueOne = 1000.0 / float(step.pace_max_seconds_per_km)
+        built.targetValueTwo = 1000.0 / float(step.pace_min_seconds_per_km)
+    return built
 
 
 def canonical_to_garmin(w: WorkoutInput) -> dict[str, Any]:
@@ -312,6 +344,16 @@ def garmin_to_canonical(native: dict[str, Any]) -> dict[str, Any]:
             out.update(kind="duration", duration_seconds=value)
         else:
             out.update(kind="open")
+        target = step.get("targetType") or {}
+        if isinstance(target, dict) and target.get("workoutTargetTypeKey") == "pace.zone":
+            v1, v2 = step.get("targetValueOne"), step.get("targetValueTwo")
+            try:
+                if v1 and v2:
+                    # Values are speeds in m/s (one=slow bound, two=fast).
+                    out["pace_min_seconds_per_km"] = round(1000.0 / float(v2), 2)
+                    out["pace_max_seconds_per_km"] = round(1000.0 / float(v1), 2)
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
         return out
 
     raw_segments = sorted(
