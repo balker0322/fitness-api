@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="mink">
+  <!-- ears -->
+  <circle cx="16" cy="19" r="7" fill="#5b3a29"/>
+  <circle cx="48" cy="19" r="7" fill="#5b3a29"/>
+  <circle cx="16" cy="19" r="3.4" fill="#e9b8a2"/>
+  <circle cx="48" cy="19" r="3.4" fill="#e9b8a2"/>
+  <!-- head -->
+  <ellipse cx="32" cy="36" rx="21" ry="18" fill="#6d4630"/>
+  <!-- cream muzzle / chin patch -->
+  <ellipse cx="32" cy="45" rx="11.5" ry="8.5" fill="#f4e3cf"/>
+  <!-- eyes -->
+  <circle cx="23.5" cy="34" r="2.8" fill="#20130c"/>
+  <circle cx="40.5" cy="34" r="2.8" fill="#20130c"/>
+  <circle cx="24.4" cy="33.1" r="0.95" fill="#ffffff"/>
+  <circle cx="41.4" cy="33.1" r="0.95" fill="#ffffff"/>
+  <!-- blush -->
+  <ellipse cx="16.5" cy="41" rx="3.4" ry="2" fill="#eda27e" opacity="0.65"/>
+  <ellipse cx="47.5" cy="41" rx="3.4" ry="2" fill="#eda27e" opacity="0.65"/>
+  <!-- nose -->
+  <path d="M28.6 41.6h6.8c.9 0 1.4 1 1 1.8-.8 1.7-2.4 3.4-4.4 3.4s-3.6-1.7-4.4-3.4c-.4-.8.1-1.8 1-1.8z" fill="#33200f"/>
+  <!-- mouth -->
+  <path d="M32 46.8v2.4M32 49.2c-1.2 1.4-3.2 1.9-5 1.2M32 49.2c1.2 1.4 3.2 1.9 5 1.2" fill="none" stroke="#33200f" stroke-width="1.7" stroke-linecap="round"/>
+  <!-- tiny fang -->
+  <path d="M29.6 50.6h2.9l-1.45 2.6z" fill="#ffffff"/>
+  <!-- whiskers -->
+  <path d="M13 44l-6.5-1.6M13.4 47.5l-6.2 1M51 44l6.5-1.6M50.6 47.5l6.2 1" stroke="#402a1d" stroke-width="1.3" stroke-linecap="round" opacity="0.55"/>
+</svg>

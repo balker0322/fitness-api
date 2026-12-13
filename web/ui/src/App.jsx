@@ -125,7 +125,7 @@ export default function App() {
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand"><img className="brand-logo" src="/assets/logos/mink.png" alt="mink logo" />mink</div>
+        <div className="brand"><img className="brand-logo" src="/assets/logos/mink.svg" alt="mink logo" />mink</div>
         {NAV.map((item) => (
           <button
             key={item.id}
