@@ -52,6 +52,10 @@ class FakeCorosProvider:
         self.extra_activities = []
         self.updated = None
         self.auth_error = False
+        self.rest_programs: dict[str, dict] = {}
+        self.rest_schedule: list[tuple[str, dict]] = []
+        self._rest_next_program = 1000
+        self._rest_next_plan = 100
 
     async def startup(self):
         return None
@@ -130,6 +134,99 @@ class FakeCorosProvider:
     async def delete_workout(self, workout_id):  # upstream unsupported; facade must not call
         self.deleted_hard = True
         raise AssertionError("hard delete must not be called for COROS")
+
+    # -- Training Hub REST (fake) -------------------------------------------
+    async def list_exercise_catalogue(self, sport_code):
+        def block(oid, overview, etype):
+            return {
+                "id": str(oid),
+                "overview": overview,
+                "exerciseType": etype,
+                "targetType": 2,
+                "targetValue": 300,
+                "intensityType": 0,
+                "intensityValue": 0,
+                "intensityValueExtend": 0,
+                "sets": 1,
+                "restType": 3,
+                "restValue": 0,
+            }
+
+        if sport_code == 4:
+            return [
+                block(501, "sid_strength_squat", 2),
+                block(502, "sid_strength_push_ups", 2),
+                block(503, "sid_strength_planks", 2),
+            ]
+        catalogues = {
+            1: [
+                block(601, "sid_run_warm_up_dist", 1),
+                block(602, "sid_run_training", 2),
+                block(603, "sid_run_rest_time", 4),
+                block(604, "sid_run_cool_down_dist", 3),
+            ],
+            2: [
+                block(611, "sid_bike_warm_up_dist", 1),
+                block(612, "sid_bike_dist_speed", 2),
+                block(613, "sid_bike_rest_time", 4),
+                block(614, "sid_bike_cool_down_dist", 3),
+            ],
+            3: [
+                block(621, "sid_poolswim_warm_up_dist", 1),
+                block(622, "sid_poolswim_dist_default", 2),
+                block(623, "sid_poolswim_rest_time", 4),
+                block(624, "sid_poolswim_cool_down_dist", 3),
+            ],
+        }
+        return catalogues.get(sport_code, [])
+
+    async def add_program(self, payload):
+        self._rest_next_program += 1
+        pid = str(self._rest_next_program)
+        stored = dict(payload)
+        stored["id"] = pid
+        self.rest_programs[pid] = stored
+        return pid
+
+    async def fetch_program(self, program_id):
+        stored = self.rest_programs.get(str(program_id))
+        return dict(stored) if stored else None
+
+    async def get_training_schedule(self, start_date, end_date):
+        entities = [
+            {"happenDay": day, "idInPlan": str(prog.get("idInPlan"))}
+            for day, prog in self.rest_schedule
+        ]
+        max_plan = max((int(prog.get("idInPlan") or 0) for _, prog in self.rest_schedule), default=0)
+        return {
+            "maxIdInPlan": max_plan,
+            "entities": entities,
+            "programs": [dict(prog) for _, prog in self.rest_schedule],
+        }
+
+    async def schedule_update(self, payload):
+        days = {str(e.get("idInPlan")): str(e.get("happenDay")) for e in payload.get("entities") or []}
+        for prog in payload.get("programs") or []:
+            ip = str(prog.get("idInPlan"))
+            day = days.get(ip, "")
+            self.rest_schedule = [(d, p) for d, p in self.rest_schedule if str(p.get("idInPlan")) != ip]
+            self.rest_schedule.append((day, dict(prog)))
+
+    async def find_schedule_entry(self, date, id_in_plan):
+        compact = str(date).replace("-", "")
+        for day, prog in self.rest_schedule:
+            if day == compact and str(prog.get("idInPlan")) == str(id_in_plan):
+                return dict(prog)
+        return None
+
+    async def remove_scheduled_workout_rest(self, date, id_in_plan):
+        compact = str(date).replace("-", "")
+        before = len(self.rest_schedule)
+        self.rest_schedule = [
+            (d, p) for d, p in self.rest_schedule
+            if not (d == compact and str(p.get("idInPlan")) == str(id_in_plan))
+        ]
+        return len(self.rest_schedule) != before
 
 
 class FakeGarminProvider:
@@ -1704,3 +1801,178 @@ def test_connect_coros_requires_email_password():
         _asyncio.run(_real_connect_coros(WebSettings(), {}))
     with pytest.raises(ProviderAuthError, match="requires email and password"):
         _asyncio.run(_real_connect_coros(WebSettings(), {"email": "a@b.c"}))
+
+
+def test_coros_rest_endurance_translator_pace_distance_and_repeat():
+    import asyncio as _asyncio
+
+    from fitness_web.canonical import (
+        WorkoutInput,
+        canonical_to_coros_rest_endurance,
+    )
+
+    catalogue = _asyncio.run(FAKES["coros"].list_exercise_catalogue(1))
+    w = WorkoutInput(
+        name="Pace Reps",
+        sport="running",
+        segments=[
+            {"steps": [{"kind": "duration", "duration_seconds": 600, "intensity": "warmup"}]},
+            {
+                "repeat": 2,
+                "steps": [
+                    {
+                        "kind": "distance",
+                        "distance_meters": 1000,
+                        "intensity": "interval",
+                        "pace_min_seconds_per_km": 270,
+                        "pace_max_seconds_per_km": 300,
+                    },
+                    {"kind": "duration", "duration_seconds": 120, "intensity": "rest"},
+                ],
+            },
+            {"steps": [{"kind": "duration", "duration_seconds": 300, "intensity": "cooldown"}]},
+        ],
+    )
+    payload = canonical_to_coros_rest_endurance(w, catalogue)
+    assert payload["sportType"] == 1
+    exs = payload["exercises"]
+    assert [e["overview"] for e in exs] == [
+        "sid_run_warm_up_dist",
+        "sid_run_training",
+        "sid_run_rest_time",
+        "sid_run_training",
+        "sid_run_rest_time",
+        "sid_run_cool_down_dist",
+    ]
+    assert exs[0]["targetType"] == 2 and exs[0]["targetValue"] == 600
+    assert exs[1]["targetType"] == 5 and exs[1]["targetValue"] == 100000
+    assert exs[1]["intensityType"] == 3
+    assert exs[1]["intensityValue"] == 270000
+    assert exs[1]["intensityValueExtend"] == 300000
+    assert exs[2]["targetType"] == 2 and exs[2]["targetValue"] == 120
+    assert exs[1]["originId"] == "602" and "id" not in exs[1]
+
+
+def test_coros_rest_endurance_translator_swimming_and_trail():
+    import asyncio as _asyncio
+
+    from fitness_web.canonical import (
+        WorkoutInput,
+        canonical_to_coros_rest_endurance,
+    )
+
+    swim_cat = _asyncio.run(FAKES["coros"].list_exercise_catalogue(3))
+    swim = WorkoutInput(
+        name="Pool Set",
+        sport="swimming",
+        segments=[
+            {"steps": [{"kind": "distance", "distance_meters": 200, "intensity": "warmup"}]},
+            {"steps": [{"kind": "distance", "distance_meters": 400, "intensity": "active"}]},
+        ],
+    )
+    payload = canonical_to_coros_rest_endurance(swim, swim_cat)
+    assert payload["sportType"] == 3
+    assert payload["exercises"][0]["overview"] == "sid_poolswim_warm_up_dist"
+    assert payload["exercises"][1]["overview"] == "sid_poolswim_dist_default"
+    assert payload["exercises"][1]["targetValue"] == 40000
+
+    run_cat = _asyncio.run(FAKES["coros"].list_exercise_catalogue(1))
+    trail = WorkoutInput(
+        name="Trail Outing",
+        sport="trail_running",
+        segments=[{"steps": [{"kind": "duration", "duration_seconds": 1800, "intensity": "active"}]}],
+    )
+    tpayload = canonical_to_coros_rest_endurance(trail, run_cat)
+    assert tpayload["sportType"] == 5
+    assert tpayload["exercises"][0]["overview"] == "sid_run_training"
+
+
+def test_coros_rest_endurance_readback_mcp_shape():
+    from fitness_web.canonical import coros_rest_endurance_to_canonical
+
+    entry = {
+        "name": "Server Written",
+        "sportType": 1,
+        "exercises": [
+            {"overview": "sid_run_warm_up_dist", "exerciseType": 1, "targetType": 2, "targetValue": 600, "sortNo": 1 << 24},
+            {"overview": "sid_run_training", "exerciseType": 2, "targetType": 2, "targetValue": 300, "intensityType": 3, "intensityValue": 315000, "intensityValueExtend": 345000, "sortNo": 2 << 24},
+            {"overview": "sid_run_training", "exerciseType": 2, "targetType": 5, "targetValue": 200000, "intensityType": 0, "sortNo": 3 << 24},
+        ],
+    }
+    canonical = coros_rest_endurance_to_canonical(entry)
+    assert canonical["sport"] == "running"
+    assert canonical["segments"][0]["steps"][0]["intensity"] == "warmup"
+    step = canonical["segments"][1]["steps"][0]
+    assert step["intensity"] == "interval"
+    assert step["pace_min_seconds_per_km"] == 315
+    assert step["pace_max_seconds_per_km"] == 345
+    assert canonical["segments"][2]["steps"][0] == {
+        "kind": "distance",
+        "distance_meters": 2000.0,
+        "intensity": "active",
+    }
+
+
+def test_facade_coros_rest_scheduled_create_and_get(client):
+    import asyncio as _asyncio
+
+    from fitness_web.canonical import WorkoutInput
+    from fitness_web.db import User
+    from fitness_web.facade import FitnessFacade
+    from fitness_web.providers import decrypt_creds, get_connection
+    from fitness_web.security import encrypt_json
+
+    register(client)
+    connect(client, "coros")
+
+    # Stored password => REST-primary writes (new COROS connections).
+    session = client.app.state.session_factory()
+    settings = client.app.state.settings
+    me = client.get("/api/me").json()
+    conn = get_connection(session, me["id"], "coros")
+    creds = decrypt_creds(settings, conn)
+    creds["password"] = "pw"
+    conn.credentials_encrypted = encrypt_json(settings, creds)
+    session.commit()
+    user = session.query(User).filter(User.id == me["id"]).first()
+    facade = FitnessFacade(session, settings, user)
+
+    async def run():
+        created = await facade.create_scheduled_workout(
+            WorkoutInput(
+                name="REST Pace Run",
+                sport="running",
+                segments=[
+                    {"steps": [{"kind": "duration", "duration_seconds": 600, "intensity": "warmup"}]},
+                    {
+                        "steps": [
+                            {
+                                "kind": "duration",
+                                "duration_seconds": 300,
+                                "intensity": "interval",
+                                "pace_seconds_per_km": 300,
+                            }
+                        ]
+                    },
+                ],
+            ),
+            "2026-12-24",
+            provider="coros",
+        )
+        fetched = await facade.get_scheduled_workout(created["id"], provider="coros")
+        return created, fetched
+
+    created, fetched = _asyncio.run(run())
+    coros = FAKES["coros"]
+    assert created["date"] == "2026-12-24"
+    assert coros.created_course is None  # MCP path not used
+    assert len(coros.rest_schedule) == 1
+    prog = coros.rest_schedule[0][1]
+    assert prog["sportType"] == 1
+    assert prog["exercises"][1]["intensityType"] == 3
+    assert fetched["workout"]["name"] == "REST Pace Run"
+    assert fetched["workout"]["sport"] == "running"
+    steps = [s for seg in fetched["workout"]["segments"] for s in seg["steps"]]
+    pace_steps = [s for s in steps if s.get("pace_min_seconds_per_km")]
+    assert pace_steps and pace_steps[0]["pace_min_seconds_per_km"] == 285
+    session.close()

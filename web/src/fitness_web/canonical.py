@@ -14,6 +14,7 @@ provider is connected. Internally it translates to/from:
 
 from __future__ import annotations
 
+import copy
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -624,6 +625,200 @@ def coros_rest_to_canonical(entry: dict[str, Any]) -> dict[str, Any]:
         "name": entry.get("name") or "",
         "description": entry.get("overview") or "",
         "sport": "strength",
+        "segments": segments or [{"repeat": 1, "steps": []}],
+    }
+
+
+# -- COROS Training Hub REST endurance (run/bike/trail/swim) -----------------
+
+_COROS_REST_PREFIX = {1: "run", 2: "bike", 3: "poolswim", 5: "run"}
+_COROS_REST_MAIN = {
+    1: "sid_run_training",
+    2: "sid_bike_dist_speed",
+    3: "sid_poolswim_dist_default",
+    5: "sid_run_training",
+}
+
+
+def _coros_rest_block(
+    catalogue: list[dict[str, Any]], sport_code: int, role: str
+) -> dict[str, Any]:
+    prefix = _COROS_REST_PREFIX.get(sport_code, "run")
+    wanted = {
+        "warmup": f"sid_{prefix}_warm_up_dist",
+        "cooldown": f"sid_{prefix}_cool_down_dist",
+        "rest": f"sid_{prefix}_rest_time",
+    }.get(role) or _COROS_REST_MAIN.get(sport_code, "")
+    for entry in catalogue:
+        if isinstance(entry, dict) and entry.get("overview") == wanted and entry.get("id"):
+            return entry
+    # Fall back by exerciseType role (1 warmup, 3 cooldown, 4 rest, 2 main).
+    role_type = {"warmup": 1, "cooldown": 3, "rest": 4}.get(role, 2)
+    for entry in catalogue:
+        if isinstance(entry, dict) and entry.get("id") and int(entry.get("exerciseType") or 0) == role_type:
+            return entry
+    raise ValueError(
+        f"No COROS catalogue block for sport code {sport_code} role '{role}'."
+    )
+
+
+def canonical_to_coros_rest_endurance(
+    w: WorkoutInput, catalogue: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Translate running/cycling/trail/swimming to a REST program.
+
+    Catalogue blocks are cloned per step (segment repeats expand to
+    repeated exercises, as COROS itself stores MCP-created courses).
+    Durations use targetType 2 (seconds), distances targetType 5
+    (meters x 100), pace targets intensityType 3 in the server's
+    native milliseconds-per-km storage (pace x 1000), matching how
+    MCP-created entries appear in REST schedule reads.
+    """
+    if w.sport == "strength":
+        raise ValueError("Use canonical_to_coros_rest for strength workouts.")
+    sport_code = COROS_SPORT_CODES.get(w.sport)
+    if sport_code is None:
+        raise ValueError(f"Sport '{w.sport}' has no COROS REST sport code.")
+
+    exercises: list[dict[str, Any]] = []
+
+    def emit(st: Any) -> None:
+        if st.kind == "reps":
+            raise ValueError(
+                "Reps steps are only supported for COROS strength workouts."
+            )
+        if st.intensity == "warmup":
+            role = "warmup"
+        elif st.intensity == "cooldown":
+            role = "cooldown"
+        elif st.intensity in ("rest", "recovery") and st.kind == "duration" and not getattr(st, "movement", None):
+            role = "rest"
+        else:
+            role = "main"
+        block = _coros_rest_block(catalogue, sport_code, role)
+        ex = copy.deepcopy(block)
+        ex["originId"] = str(block.get("id"))
+        ex.pop("id", None)
+        ex.pop("programId", None)
+        if st.kind == "distance":
+            ex["targetType"] = 5
+            ex["targetValue"] = int(round(float(st.distance_meters or 0) * 100))
+        elif st.kind == "duration":
+            ex["targetType"] = 2
+            ex["targetValue"] = int(st.duration_seconds or 0)
+        else:  # open / lap steps
+            ex["targetType"] = 1
+            ex["targetValue"] = 0
+        pace_min = getattr(st, "pace_min_seconds_per_km", None)
+        pace_max = getattr(st, "pace_max_seconds_per_km", None)
+        if pace_min is not None and pace_max is not None:
+            ex["intensityType"] = 3
+            ex["intensityValue"] = int(round(float(pace_min) * 1000))
+            ex["intensityValueExtend"] = int(round(float(pace_max) * 1000))
+        else:
+            ex["intensityType"] = 0
+            ex["intensityValue"] = 0
+            ex["intensityValueExtend"] = 0
+        ex["intensityCustom"] = 0
+        ex["sets"] = 1
+        ex["restType"] = 3
+        ex["restValue"] = 0
+        ex["isGroup"] = False
+        ex["groupId"] = "0"
+        ex["sortNo"] = (len(exercises) + 1) << 24
+        exercises.append(ex)
+
+    for seg in w.segments:
+        for _ in range(max(int(seg.repeat or 1), 1)):
+            for st in seg.steps:
+                emit(st)
+    return {
+        "name": w.name,
+        "overview": w.description or "",
+        "sportType": sport_code,
+        "exercises": exercises,
+        "exerciseNum": len(exercises),
+        "duration": 0,
+        "distance": 0,
+    }
+
+
+_COROS_REST_SEGMENT_LABELS = {
+    "warm_up_dist": "Warm Up",
+    "cool_down_dist": "Cool Down",
+    "rest_time": "Rest",
+    "training": "Training",
+    "dist_speed": "Training",
+    "dist_default": "Training",
+}
+
+
+def coros_rest_endurance_to_canonical(entry: dict[str, Any]) -> dict[str, Any]:
+    """REST endurance program/schedule entry -> canonical workout dict.
+
+    One segment per catalogue exercise. Pace values are decoded from
+    the server's milliseconds-per-km storage (values <= 10000 are
+    taken as plain seconds/km for hand-written probes).
+    """
+    sport = canonical_sport_from_coros_code(entry.get("sportType"))
+    exercises = [
+        ex
+        for ex in entry.get("exercises") or []
+        if isinstance(ex, dict)
+    ]
+    exercises.sort(key=lambda e: int(e.get("sortNo") or 0))
+    segments: list[dict[str, Any]] = []
+    for ex in exercises:
+        ex_type = int(ex.get("exerciseType") or 2)
+        target_type = int(ex.get("targetType") or 2)
+        target_value = ex.get("targetValue") or 0
+        if target_type == 5:
+            step: dict[str, Any] = {
+                "kind": "distance",
+                "distance_meters": float(target_value) / 100,
+            }
+        elif target_type == 2:
+            step = {"kind": "duration", "duration_seconds": float(target_value)}
+        else:
+            step = {"kind": "open"}
+        if ex_type == 1:
+            intensity = "warmup"
+        elif ex_type == 3:
+            intensity = "cooldown"
+        elif ex_type == 4:
+            intensity = "rest"
+        elif int(ex.get("intensityType") or 0) == 3:
+            intensity = "interval"
+            pace_min = float(ex.get("intensityValue") or 0)
+            pace_max = float(ex.get("intensityValueExtend") or 0)
+            if pace_min > 10000:
+                pace_min /= 1000
+            if pace_max > 10000:
+                pace_max /= 1000
+            if pace_min > 0 and pace_max > 0:
+                step["pace_min_seconds_per_km"] = pace_min
+                step["pace_max_seconds_per_km"] = pace_max
+        else:
+            intensity = "active"
+        step["intensity"] = intensity
+        overview = str(ex.get("overview") or "")
+        suffix = overview
+        for prefix in ("sid_run_", "sid_bike_", "sid_poolswim_"):
+            if suffix.startswith(prefix):
+                suffix = suffix[len(prefix):]
+                break
+        label = _COROS_REST_SEGMENT_LABELS.get(suffix, suffix.replace("_", " ").title())
+        segments.append(
+            {
+                "name": label or None,
+                "repeat": max(int(ex.get("sets") or 1), 1),
+                "steps": [step],
+            }
+        )
+    return {
+        "name": entry.get("name") or "",
+        "description": entry.get("overview") or "",
+        "sport": sport,
         "segments": segments or [{"repeat": 1, "steps": []}],
     }
 

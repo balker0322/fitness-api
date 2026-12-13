@@ -226,7 +226,9 @@ def build_mcp_server() -> FastMCP:
         a COROS strength workout are delete + create.
         Sport: running,
         cycling, trail_running, swimming, strength, walking, hiking,
-        or other (COROS supports running/cycling/trail_running).
+        or other (COROS supports running, cycling, trail_running,
+        swimming and strength via REST when email/password is
+        connected).
         Intensity: warmup, interval, recovery, cooldown, rest, active.
 
         provider: optional "coros" or "garmin". The workout is created
@@ -248,8 +250,9 @@ def build_mcp_server() -> FastMCP:
     ) -> dict[str, Any]:
         """Create a custom workout directly on a date in the connected
         COROS account only. Same segment shape as
-        create_scheduled_workout; COROS supports running, cycling and
-        trail_running. Returns the scheduled workout id."""
+        create_scheduled_workout; COROS supports running, cycling,
+        trail_running, swimming and strength (REST, needs
+        email/password). Returns the scheduled workout id."""
         return await _create_scheduled("coros", name, sport, segments, date, description)
 
     @mcp.tool()

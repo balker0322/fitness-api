@@ -20,11 +20,14 @@ from typing import Any, Callable
 from fitness_api.errors import ProviderAuthError
 
 from fitness_web.canonical import (
+    COROS_SPORT_CODES,
     WorkoutInput,
     canonical_sport_from_coros_activity_code,
     canonical_sport_from_coros_code,
     canonical_sport_from_garmin_key,
     canonical_to_coros_rest,
+    canonical_to_coros_rest_endurance,
+    coros_rest_endurance_to_canonical,
     coros_rest_to_canonical,
     coros_to_canonical,
     garmin_to_canonical,
@@ -357,6 +360,22 @@ class FitnessFacade:
         except Exception:
             return False
         return bool(creds.get("access_token") or creds.get("password"))
+
+    def _coros_has_password(self) -> bool:
+        """True when a COROS password is stored (REST-primary writes).
+
+        Connections carrying only an MCP browser authorization keep
+        the MCP write path; email/password connections (required for
+        new COROS connections) write via REST.
+        """
+        conn = get_connection(self.session, self.user.id, "coros")
+        if conn is None:
+            return False
+        try:
+            creds = decrypt_creds(self.settings, conn)
+        except Exception:
+            return False
+        return bool(creds.get("password"))
 
     def _is_authorized(self, conn: ProviderConnection) -> bool:
         if conn.provider == "coros":
@@ -990,8 +1009,10 @@ class FitnessFacade:
     ) -> dict[str, Any]:
         """Create a custom workout directly on a calendar date."""
         provider_name = self._selected_write_provider(provider)
-        if provider_name == "coros" and workout.sport == "strength":
-            return await self._create_coros_strength_scheduled(workout, date)
+        if provider_name == "coros" and workout.sport in COROS_SPORT_CODES and (
+            workout.sport == "strength" or self._coros_has_password()
+        ):
+            return await self._create_coros_rest_scheduled(workout, date)
         try:
             native = translate_create(provider_name, workout)
         except ValueError as exc:
@@ -1026,30 +1047,38 @@ class FitnessFacade:
             "workout": workout.model_dump(),
         }
 
-    async def _create_coros_strength_scheduled(
+    async def _create_coros_rest_scheduled(
         self, workout: WorkoutInput, date: str
     ) -> dict[str, Any]:
-        """COROS strength via Training Hub REST (MCP cannot express it).
+        """COROS workout via Training Hub REST (all supported sports).
 
         Creates the program, then assigns it to the calendar date.
         Requires email/password (REST) credentials; any existing MCP
-        browser authorization is untouched.
+        browser authorization is untouched. Trail (sport 5) reuses
+        the running catalogue blocks; swimming uses the pool-swim
+        catalogue — neither is expressible via the MCP course schema.
         """
         if not self._coros_has_rest_creds():
             raise FacadeAuthRequired(
-                "COROS strength workouts need email/password sign-in "
+                "COROS workouts need email/password sign-in "
                 "(Training Hub REST): connect COROS with email/password "
-                "on the Accounts page in the web app. Running, cycling "
-                "and trail workouts use MCP browser authorization."
+                "on the Accounts page in the web app."
             )
         compact = date.replace("-", "")
+        sport_code = COROS_SPORT_CODES[workout.sport]
+        catalogue_code = 1 if sport_code == 5 else sport_code
 
         async def _create(p: Any) -> int:
-            if not p.logged_in and p.settings.email and p.settings.password:
-                await p.login(p.settings.email, p.settings.password, p.settings.region)
-            catalogue = await p.list_exercise_catalogue(4)
+            if not getattr(p, "logged_in", False):
+                _settings = getattr(p, "settings", None)
+                if getattr(_settings, "email", None) and getattr(_settings, "password", None):
+                    await p.login(_settings.email, _settings.password, _settings.region)
+            catalogue = await p.list_exercise_catalogue(catalogue_code)
             try:
-                payload = canonical_to_coros_rest(workout, catalogue)
+                if workout.sport == "strength":
+                    payload = canonical_to_coros_rest(workout, catalogue)
+                else:
+                    payload = canonical_to_coros_rest_endurance(workout, catalogue)
             except ValueError as exc:
                 raise FacadeError(str(exc)) from exc
             program_id = await p.add_program(payload)
@@ -1100,9 +1129,10 @@ class FitnessFacade:
                 raise FacadeNotFound("Scheduled workout not found.")
             canonical = None
             if self._coros_has_rest_creds():
-                # REST entries carry full strength exercises; MCP detail
-                # has no sections for sportType 4. Fall back to MCP for
-                # non-strength (or when REST is unavailable).
+                # REST entries carry full exercises for every sport
+                # (including MCP-created runs, which COROS stores as
+                # REST blocks). Fall back to MCP detail when REST has
+                # no entry or is unavailable.
                 try:
                     sched = await self._execute(
                         provider_name,
@@ -1111,8 +1141,11 @@ class FitnessFacade:
                         ),
                     )
                     entry = _find_rest_entry(sched, id_in_plan)
-                    if entry is not None and int(entry.get("sportType") or 0) == 4:
-                        canonical = coros_rest_to_canonical(entry)
+                    if entry is not None:
+                        if int(entry.get("sportType") or 0) == 4:
+                            canonical = coros_rest_to_canonical(entry)
+                        else:
+                            canonical = coros_rest_endurance_to_canonical(entry)
                 except Exception:
                     canonical = None
             if canonical is None:
