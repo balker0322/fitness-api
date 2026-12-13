@@ -185,7 +185,14 @@ def build_mcp_server() -> FastMCP:
         [{"steps": [{"kind": "duration", "duration_seconds": 600,
         "intensity": "warmup"}, {"kind": "distance", "distance_meters":
         400, "intensity": "interval"}, {"kind": "lap"}]}]
-        with optional segment "name"/"repeat". Sport: running,
+        with optional segment "name"/"repeat". Complex intervals work
+        via repeats, e.g. warmup segment, then {"repeat": 5, "steps":
+        [{"kind": "duration", "duration_seconds": 180, "intensity":
+        "interval"}, {"kind": "duration", "duration_seconds": 90,
+        "intensity": "recovery"}]}, then a cooldown segment. Note:
+        steps have no pace/heart-rate/cadence/power targets — only
+        kind (duration/distance/lap/open), its value, and intensity.
+        Sport: running,
         cycling, trail_running, swimming, strength, walking, hiking,
         or other (COROS supports running/cycling/trail_running).
         Intensity: warmup, interval, recovery, cooldown, rest, active.
@@ -237,7 +244,12 @@ def build_mcp_server() -> FastMCP:
         Dates are yyyy-mm-dd; the default range is today through the
         next 13 days. Each entry has an opaque id, date and title —
         pass the id to get_scheduled_workout for the full workout, or
-        to update_scheduled_workout / delete_scheduled_workout.
+        to update_scheduled_workout / delete_scheduled_workout. Each
+        entry also has a "status": "completed" when a same-day
+        recorded activity matches the scheduled workout (a free
+        workout done instead does not count), "missed" when its date
+        has passed with no matching activity, otherwise "scheduled".
+        Completed entries include "completed_activity_id".
         """
         return await _run(lambda f: f.list_schedule(start_date, end_date))
 
@@ -247,7 +259,9 @@ def build_mcp_server() -> FastMCP:
         provider: str | None = None,
     ) -> dict[str, Any]:
         """Read one scheduled workout in full (name, sport, segments)
-        by the id from list_schedule or a create tool.
+        by the id from list_schedule or a create tool. The result
+        includes a completion "status" (completed/scheduled/missed;
+        see list_schedule).
 
         provider: optional "coros" or "garmin" safety check — the id
         already identifies its account, so when given it must match.

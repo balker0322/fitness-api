@@ -201,6 +201,47 @@ def _first_str(item: dict[str, Any], keys: tuple[str, ...]) -> str | None:
     return None
 
 
+def _norm_title(text: Any) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(text or "").lower())).strip()
+
+
+def _titles_match(a: Any, b: Any) -> bool:
+    na, nb = _norm_title(a), _norm_title(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    short, long = (na, nb) if len(na) <= len(nb) else (nb, na)
+    # Containment (e.g. plan title vs. watch-recorded name), with a
+    # length guard so generic words like "run" cannot match.
+    return len(short) >= 6 and short in long
+
+
+def _match_activity(
+    entry_date: str,
+    title: str | None,
+    sport: str | None,
+    workout_id: str | None,
+    records: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Find the same-day recorded activity that completes a scheduled
+    workout. Garmin activities carry the template workoutId, which is
+    an exact match; otherwise fall back to same-date + title/sport
+    similarity (a free workout started instead will not match)."""
+    same_day = [r for r in records if r.get("date") == entry_date]
+    if workout_id:
+        for rec in same_day:
+            if rec.get("workout_id") and str(rec["workout_id"]) == str(workout_id):
+                return rec
+    for rec in same_day:
+        rec_sport = rec.get("sport")
+        if sport and rec_sport and rec_sport != "other" and rec_sport != sport:
+            continue
+        if _titles_match(title, rec.get("title")):
+            return rec
+    return None
+
+
 # -- facade ------------------------------------------------------------------------
 
 
@@ -537,6 +578,59 @@ class FitnessFacade:
             ),
         }
 
+    def _activity_match_record(
+        self, provider_name: str, item: Any
+    ) -> dict[str, Any] | None:
+        summary = self._activity_summary(provider_name, item)
+        if summary is None or not isinstance(item, dict):
+            return None
+        workout_id = str(item.get("workoutId") or "").strip()
+        return {
+            **summary,
+            "date": (summary.get("date") or "")[:10],
+            "workout_id": workout_id if workout_id and workout_id != "0" else None,
+        }
+
+    async def _activities_for_matching(
+        self, provider_name: str, start: str, end: str
+    ) -> list[dict[str, Any]]:
+        """Recorded activities of one account in [start, end] (yyyy-mm-dd),
+        for scheduled-workout completion matching. Best-effort."""
+        try:
+            result = await self._execute(
+                provider_name,
+                lambda p: p.list_activities(
+                    page=1, size=50, start_date=start, end_date=end
+                ),
+            )
+        except Exception:
+            return []
+        items = _find_items(
+            result,
+            ("dataList", "activities", "activityList", "list", "items", "result"),
+        )
+        records = []
+        for item in items:
+            rec = self._activity_match_record(provider_name, item)
+            if rec and rec["date"] and start <= rec["date"] <= end:
+                records.append(rec)
+        return records
+
+    def _scheduled_status(
+        self,
+        entry_date: str,
+        title: str | None,
+        sport: str | None,
+        workout_id: str | None,
+        records: list[dict[str, Any]],
+    ) -> tuple[str, str | None]:
+        matched = _match_activity(entry_date, title, sport, workout_id, records)
+        if matched is not None:
+            return "completed", matched["id"]
+        if entry_date and entry_date < date.today().isoformat():
+            return "missed", None
+        return "scheduled", None
+
     async def list_activities(
         self,
         page: int = 1,
@@ -762,6 +856,7 @@ class FitnessFacade:
                 continue
             items = _find_items(result, ("scheduleList", "schedules", "list", "items"))
             hidden = self._tombstone_ids(provider_name)
+            records = await self._activities_for_matching(provider_name, start, end)
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -775,6 +870,7 @@ class FitnessFacade:
                     )
                 title = _first_str(item, ("workoutName", "name", "title"))
                 entry: dict[str, Any] = {"date": day, "title": title}
+                entry_workout_id: str | None = None
                 if provider_name == "garmin":
                     scheduled_id = (
                         _first_str(item, ("scheduledId", "scheduledWorkoutId", "id")) or ""
@@ -788,12 +884,19 @@ class FitnessFacade:
                     )
                     if sport_key:
                         entry["sport"] = canonical_sport_from_garmin_key(sport_key)
+                    entry_workout_id = workout_id or None
                 else:
                     in_plan = _first_str(item, ("idInPlan",)) or ""
                     native = f"schedule:{day}:{in_plan or title or day}"
                 if native in hidden:
                     continue
                 entry = {"id": self._opaque(provider_name, native), **entry}
+                status, activity_id = self._scheduled_status(
+                    day, title, entry.get("sport"), entry_workout_id, records
+                )
+                entry["status"] = status
+                if activity_id:
+                    entry["completed_activity_id"] = activity_id
                 scheduled.append(entry)
         if not scheduled and errors and len(errors) == len(capable):
             raise errors[0]
@@ -903,6 +1006,7 @@ class FitnessFacade:
         provider_name, native_id, refs = await self._resolve_scheduled(opaque_id, provider)
         if native_id in self._tombstone_ids(provider_name):
             raise FacadeNotFound("Scheduled workout not found.")
+        workout_id = ""
         if provider_name == "coros":
             id_in_plan = str(refs.get("id_in_plan") or "")
             if not id_in_plan.isdigit():
@@ -925,7 +1029,28 @@ class FitnessFacade:
                 provider_name, lambda p: p.get_workout(workout_id)
             )
             canonical = garmin_to_canonical(result if isinstance(result, dict) else {})
-        return {"id": opaque_id, "date": refs.get("date"), "workout": canonical}
+        entry_date = str(refs.get("date") or "")
+        records = (
+            await self._activities_for_matching(provider_name, entry_date, entry_date)
+            if entry_date
+            else []
+        )
+        status, activity_id = self._scheduled_status(
+            entry_date,
+            canonical.get("name"),
+            canonical.get("sport"),
+            workout_id or None,
+            records,
+        )
+        out: dict[str, Any] = {
+            "id": opaque_id,
+            "date": refs.get("date"),
+            "status": status,
+            "workout": canonical,
+        }
+        if activity_id:
+            out["completed_activity_id"] = activity_id
+        return out
 
     async def update_scheduled_workout(
         self,

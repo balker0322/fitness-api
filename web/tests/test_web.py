@@ -46,6 +46,7 @@ class FakeCorosProvider:
         self.scheduled_updated = None
         self.scheduled_detail = None
         self.created_course = None
+        self.extra_activities = []
         self.updated = None
         self.auth_error = False
 
@@ -61,7 +62,8 @@ class FakeCorosProvider:
                 "COROS MCP rejected the request (401): set "
                 "COROS_MCP_ACCESS_TOKEN (settings.mcp_access_token)."
             )
-        return {"dataList": [{"labelId": "act1", "sportType": 100, "startTimeLocal": "2026-12-01 07:00:00"}]}
+        base = {"labelId": "act1", "sportType": 100, "startTimeLocal": "2026-12-01 07:00:00"}
+        return {"dataList": [base, *self.extra_activities]}
 
     async def list_workouts(self, **kwargs):
         if self.auth_error:
@@ -137,6 +139,7 @@ class FakeGarminProvider:
         self.scheduled = None
         self.unscheduled = None
         self.detail_course = None
+        self.activity_override = None
         self.deleted = False
 
     async def startup(self):
@@ -146,6 +149,8 @@ class FakeGarminProvider:
         return {"email": "g@b.c"}
 
     async def list_activities(self, page=1, size=20, **kwargs):
+        if self.activity_override is not None:
+            return {"activities": [self.activity_override]}
         return {
             "activities": [
                 {
@@ -831,6 +836,125 @@ def test_mcp_list_and_read_schedule_garmin(client):
     )
     assert read["workout"]["name"] == "Tempo"
     assert read["workout"]["sport"] == "running"
+
+
+def test_schedule_completion_status_coros_title_match(client):
+    register(client)
+    connect(client, "coros")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+    fake = FAKES["coros"]
+
+    # A free workout on the scheduled day does NOT complete it.
+    fake.extra_activities = [
+        {
+            "labelId": "act-free",
+            "sportType": 100,
+            "name": "Outdoor Run",
+            "startTimeLocal": "2026-12-20 07:00:00",
+        }
+    ]
+    out = mcp_tool(
+        client, token, "list_schedule",
+        {"start_date": "2026-12-14", "end_date": "2026-12-27"},
+    )
+    entry = out["schedule"][0]
+    assert entry["status"] != "completed"
+    assert "completed_activity_id" not in entry
+
+    # A same-day activity matching the scheduled title completes it.
+    fake.extra_activities = [
+        {
+            "labelId": "act-done",
+            "sportType": 100,
+            "name": "Tempo Run",
+            "startTimeLocal": "2026-12-20 07:00:00",
+        }
+    ]
+    out = mcp_tool(
+        client, token, "list_schedule",
+        {"start_date": "2026-12-14", "end_date": "2026-12-27"},
+    )
+    entry = out["schedule"][0]
+    assert entry["status"] == "completed"
+    assert entry["completed_activity_id"]
+
+    # get_scheduled_workout reports completion too (matches the
+    # workout's own name, which is what a watch records).
+    fake.extra_activities = [
+        {
+            "labelId": "act-done-2",
+            "sportType": 100,
+            "name": "Easy Run",
+            "startTimeLocal": "2026-12-20 08:00:00",
+        }
+    ]
+    read = mcp_tool(
+        client, token, "get_scheduled_workout",
+        {"scheduled_workout_id": entry["id"]},
+    )
+    assert read["status"] == "completed"
+    assert read["completed_activity_id"]
+
+
+def test_schedule_completion_status_garmin_workout_id_match(client):
+    register(client)
+    connect(client, "garmin")
+    token = mcp_token(client)
+    mcp_initialize(client, token)
+
+    # Exact workoutId linkage completes it even with a different title.
+    FAKES["garmin"].activity_override = {
+        "activityId": 123,
+        "name": "Morning Activity",
+        "sportType": {"sportTypeId": 1, "sportTypeKey": "running"},
+        "startTimeLocal": "2026-12-20T07:00:00",
+        "workoutId": 11,
+    }
+    out = mcp_tool(
+        client, token, "list_schedule",
+        {"start_date": "2026-12-14", "end_date": "2026-12-27"},
+    )
+    entry = out["schedule"][0]
+    assert entry["status"] == "completed"
+    assert entry["completed_activity_id"]
+
+    read = mcp_tool(
+        client, token, "get_scheduled_workout",
+        {"scheduled_workout_id": entry["id"]},
+    )
+    assert read["status"] == "completed"
+
+
+def test_scheduled_status_missed_and_scheduled_unit():
+    from fitness_web.facade import FitnessFacade, _match_activity
+
+    records = [
+        {
+            "id": "a1",
+            "title": "Outdoor Run",
+            "sport": "running",
+            "date": "2026-12-12",
+            "workout_id": None,
+        }
+    ]
+    # Free workout instead of the planned one: no match.
+    assert _match_activity("2026-12-12", "6km Easy Run", "running", None, records) is None
+    # Title match on the same day.
+    hit = _match_activity(
+        "2026-12-12", "Outdoor Run", "running", None, records
+    )
+    assert hit is not None
+
+    facade = FitnessFacade.__new__(FitnessFacade)
+    assert facade._scheduled_status("2000-01-01", "X", None, None, []) == (
+        "missed",
+        None,
+    )
+    assert facade._scheduled_status("2999-01-01", "X", None, None, []) == (
+        "scheduled",
+        None,
+    )
 
 
 def test_coros_auth_error_is_translated(client):
