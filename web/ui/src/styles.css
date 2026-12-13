@@ -212,3 +212,10 @@ code.mono, .mono {
 .auth-tabs button.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
 .auth-form { display: grid; gap: 14px; }
 .auth-form .btn { width: 100%; }
+
+.provider-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+.provider-title svg { display: block; flex: none; }

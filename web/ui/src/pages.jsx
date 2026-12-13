@@ -387,6 +387,23 @@ export function SchedulePage() {
 
 /* ---------------- accounts ---------------- */
 
+function CorosLogo() {
+  return (
+    <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <path d="M3 26 L12 7 L17 16 L20.5 11 L29 26 Z" fill="#00A9E0" />
+    </svg>
+  );
+}
+
+function GarminLogo() {
+  return (
+    <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <path d="M16 4 L29 27 L3 27 Z" fill="none" stroke="#0072BC" strokeWidth="3" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+
 export function AccountsPage({ me, reloadMe }) {
   const [garmin, setGarmin] = useState({ email: '', password: '' });
   const [coros, setCoros] = useState({ email: '', password: '' });
@@ -427,6 +444,26 @@ export function AccountsPage({ me, reloadMe }) {
       </div>
     </form>
   );
+  const garminPasswordForm = (submitLabel) => (
+    <form onSubmit={(e) => { e.preventDefault(); act(() => api.connectGarmin(garmin.email, garmin.password)); }}>
+      <div className="stack" style={{ gap: 12 }}>
+        <div className="field">
+          <label htmlFor="gemail">Garmin email</label>
+          <input id="gemail" type="email" autoComplete="username" required value={garmin.email} onChange={(e) => setGarmin({ ...garmin, email: e.target.value })} />
+        </div>
+        <div className="field">
+          <label htmlFor="gpass">Garmin password</label>
+          <input id="gpass" type="password" autoComplete="current-password" required value={garmin.password} onChange={(e) => setGarmin({ ...garmin, password: e.target.value })} />
+        </div>
+        <div>
+          <button className="btn primary" type="submit" disabled={busy}>{submitLabel}</button>
+        </div>
+        <p className="muted small" style={{ margin: 0 }}>
+          Credentials are encrypted at rest and used only to sign in to Garmin Connect.
+        </p>
+      </div>
+    </form>
+  );
 
   return (
     <div className="stack">
@@ -436,7 +473,7 @@ export function AccountsPage({ me, reloadMe }) {
       <div className="grid grid-2">
         <section className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h3 style={{ margin: 0 }}>COROS</h3>
+            <span className="provider-title"><CorosLogo /><h3 style={{ margin: 0 }}>COROS</h3></span>
             {byProvider.coros ? (
               <span className="badge ok"><span className="dot ok" />Connected</span>
             ) : (
@@ -466,7 +503,7 @@ export function AccountsPage({ me, reloadMe }) {
 
         <section className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h3 style={{ margin: 0 }}>Garmin</h3>
+            <span className="provider-title"><GarminLogo /><h3 style={{ margin: 0 }}>Garmin</h3></span>
             {byProvider.garmin ? (
               <span className="badge ok"><span className="dot ok" />Connected</span>
             ) : (
@@ -479,29 +516,12 @@ export function AccountsPage({ me, reloadMe }) {
               <div className="row-actions">
                 <button className="btn sm danger" disabled={busy} onClick={() => act(() => api.disconnect('garmin'))}>Disconnect</button>
               </div>
+              {garminPasswordForm('Update email/password')}
             </div>
           ) : (
-            <form
-              style={{ marginTop: 14 }}
-              onSubmit={(e) => { e.preventDefault(); act(() => api.connectGarmin(garmin.email, garmin.password)); }}
-            >
-              <div className="stack" style={{ gap: 12 }}>
-                <div className="field">
-                  <label htmlFor="gemail">Garmin email</label>
-                  <input id="gemail" type="email" required value={garmin.email} onChange={(e) => setGarmin({ ...garmin, email: e.target.value })} />
-                </div>
-                <div className="field">
-                  <label htmlFor="gpass">Garmin password</label>
-                  <input id="gpass" type="password" required value={garmin.password} onChange={(e) => setGarmin({ ...garmin, password: e.target.value })} />
-                </div>
-                <div>
-                  <button className="btn primary" type="submit" disabled={busy}>Connect Garmin</button>
-                </div>
-                <p className="muted small" style={{ margin: 0 }}>
-                  Credentials are encrypted at rest and used only to sign in to Garmin Connect.
-                </p>
-              </div>
-            </form>
+            <div style={{ marginTop: 14 }}>
+              {garminPasswordForm('Connect Garmin')}
+            </div>
           )}
         </section>
       </div>
